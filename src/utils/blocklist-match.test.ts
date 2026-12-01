@@ -219,6 +219,7 @@ describe('compiled patterns', () => {
       word: 'anal',
       rules: rules({ scope: 'token' }),
       judgeEmbeddings: true,
+      category: 'offensive',
     }]
     expect(classifyName('analmaster', terms).verdict).toBe('ambiguous')
     expect(terms[0].compiled).toBeInstanceOf(RegExp)

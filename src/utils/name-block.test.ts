@@ -27,7 +27,13 @@ const env = (AI: JudgmentAI, over: Partial<BlockEnv> = {}): BlockEnv => ({ AI, J
 describe.skipIf(!sqliteAvailable())('resolveUsernameBlock', () => {
   it('blocks scoped hits even while AI is disabled', async () => {
     const { db } = setup()
-    expect(await resolveUsernameBlock(db, 'aa-zxqword', {})).toEqual({ kind: 'reserved' })
+    expect(await resolveUsernameBlock(db, 'aa-zxqword', {})).toEqual({ kind: 'reserved', category: 'slur' })
+  })
+
+  it('reports no category when terms under different labels block the same name', async () => {
+    const { db, sqlite } = setup('zxqword', 'Hate Groups')
+    sqlite.prepare("INSERT INTO reserved_words (word, category, created_at, match_scope) VALUES ('aa', 'system', 1, 'token')").run()
+    expect(await resolveUsernameBlock(db, 'aa-zxqword', {})).toEqual({ kind: 'reserved', category: null })
   })
 
   it.each([{}, { JUDGMENT_BLOCK_MIN: '0.5' }, { AI: ai(0.9) }, { AI: ai(0.9), JUDGMENT_BLOCK_MIN: '' }])(
@@ -49,20 +55,20 @@ describe.skipIf(!sqliteAvailable())('resolveUsernameBlock', () => {
     expect(await resolveUsernameBlock(first.db, 'zxqwordextra', env(AI))).toEqual({ kind: 'clear' })
     const second = setup('zqx', 'slur')
     expect(await resolveUsernameBlock(second.db, 'zqxextra', env(AI))).toEqual({ kind: 'clear' })
-    expect(await resolveUsernameBlock(second.db, 'aa-zqx', env(AI))).toEqual({ kind: 'reserved' })
+    expect(await resolveUsernameBlock(second.db, 'aa-zqx', env(AI))).toEqual({ kind: 'reserved', category: 'slur' })
     expect(AI.run).not.toHaveBeenCalled()
   })
 
   it.each(['slur', 'Foul Language ', 'Hate Groups', 'child_safety'])('judges eligible hidden words in %s', async (category) => {
     const { db } = setup('zxqword', category); const AI = ai(0.9)
-    expect(await resolveUsernameBlock(db, 'zxqwordextra', env(AI))).toEqual({ kind: 'reserved' })
+    expect(await resolveUsernameBlock(db, 'zxqwordextra', env(AI))).toEqual({ kind: 'reserved', category: category.trim() })
     expect(AI.run).toHaveBeenCalledTimes(1)
   })
 
   it.each([0, 0.1, 0.9])('caches the complete verdict at score %s until the blocklist changes', async (score) => {
     const { db, sqlite } = setup(); const AI = ai(score); const config = env(AI)
     const first = await resolveUsernameBlock(db, 'zxqwordextra', config)
-    expect(first).toEqual({ kind: score >= 0.5 ? 'reserved' : 'clear' })
+    expect(first).toEqual(score >= 0.5 ? { kind: 'reserved', category: 'slur' } : { kind: 'clear' })
     expect(sqlite.prepare('SELECT score FROM block_verdicts').get()).toEqual({ score })
     expect(await resolveUsernameBlock(db, 'zxqwordextra', config)).toEqual(first)
     expect(AI.run).toHaveBeenCalledTimes(1)
@@ -75,7 +81,7 @@ describe.skipIf(!sqliteAvailable())('resolveUsernameBlock', () => {
     const { db, sqlite } = setup(); const AI = ai(0.2)
     sqlite.prepare("INSERT INTO block_verdicts (canonical, blocklist_version, threshold, verdict, created_at) VALUES ('zxqwordextra', 1, '0.5', 'blocked', 1)").run()
     expect(await resolveUsernameBlock(db, 'zxqwordextra', env(AI))).toEqual({ kind: 'clear' })
-    expect(await resolveUsernameBlock(db, 'zxqwordextra', env(AI, { JUDGMENT_BLOCK_MIN: '0.1' }))).toEqual({ kind: 'reserved' })
+    expect(await resolveUsernameBlock(db, 'zxqwordextra', env(AI, { JUDGMENT_BLOCK_MIN: '0.1' }))).toEqual({ kind: 'reserved', category: 'slur' })
     expect(AI.run).toHaveBeenCalledTimes(2)
   })
 
@@ -89,7 +95,8 @@ describe.skipIf(!sqliteAvailable())('resolveUsernameBlock', () => {
 
   it.each([[0.59, 'clear'], [0.60, 'reserved']] as const)('enforces the starting threshold at score %s and retains it', async (score, kind) => {
     const { db, sqlite } = setup(); const AI = ai(score)
-    expect(await resolveUsernameBlock(db, 'zxqwordextra', env(AI, { JUDGMENT_BLOCK_MIN: '0.60' }))).toEqual({ kind })
+    expect(await resolveUsernameBlock(db, 'zxqwordextra', env(AI, { JUDGMENT_BLOCK_MIN: '0.60' })))
+      .toEqual(kind === 'reserved' ? { kind, category: 'slur' } : { kind })
     expect(sqlite.prepare('SELECT score FROM block_verdicts').get()).toEqual({ score })
   })
 
@@ -103,13 +110,38 @@ describe.skipIf(!sqliteAvailable())('resolveUsernameBlock', () => {
       const word = (input as { state: { flagged_word: string } }).state.flagged_word
       return { model: 'clef', answers: { meant: { type: 'noul', noul: scores[word] } } }
     })
-    expect(await resolveUsernameBlock(db, 'zxqwordextra', env({ run }, { JUDGMENT_BLOCK_MIN: '0.60' }))).toEqual({ kind: blocked ? 'reserved' : 'clear' })
+    expect(await resolveUsernameBlock(db, 'zxqwordextra', env({ run }, { JUDGMENT_BLOCK_MIN: '0.60' })))
+      .toEqual(blocked ? { kind: 'reserved', category: 'slur' } : { kind: 'clear' })
     expect(sqlite.prepare('SELECT score FROM block_verdicts').get()).toEqual({ score: blocked ? 0.75 : 0.4 })
     if (blocked) {
       expect((run.mock.lastCall?.[1] as { state: { flagged_word: string } }).state.flagged_word).toBe('xqwo')
     } else {
       expect(run).toHaveBeenCalledTimes(4)
     }
+  })
+
+  it('carries a shared judged category out of a cached blocked verdict', async () => {
+    const { db, sqlite } = setup('zxqw', 'Hate Groups')
+    for (const word of ['xqwo', 'qwor']) {
+      sqlite.prepare("INSERT INTO reserved_words (word, category, created_at) VALUES (?, 'Hate Groups', 1)").run(word)
+    }
+    const config = env(ai(0.9))
+    expect(await resolveUsernameBlock(db, 'zxqwordextra', config)).toEqual({ kind: 'reserved', category: 'Hate Groups' })
+    // The second answer comes from the cache, which does not record the guilty
+    // term, and the label survives because every judged term shares it.
+    expect(await resolveUsernameBlock(db, 'zxqwordextra', config)).toEqual({ kind: 'reserved', category: 'Hate Groups' })
+    expect(sqlite.prepare('SELECT COUNT(*) AS n FROM block_verdicts').get()).toEqual({ n: 1 })
+  })
+
+  it('reports no category for a cached verdict when the judged terms disagree', async () => {
+    const { db, sqlite } = setup('zxqw')
+    sqlite.prepare("INSERT INTO reserved_words (word, category, created_at) VALUES ('xqwo', 'Hate Groups', 1)").run()
+    sqlite.prepare("INSERT INTO reserved_words (word, category, created_at) VALUES ('qwor', 'Foul Language ', 1)").run()
+    const config = env(ai(0.9))
+    // The live judgment knows the term that crossed the threshold; the cached
+    // one only knows the name was blocked by one of the judged terms.
+    expect(await resolveUsernameBlock(db, 'zxqwordextra', config)).toEqual({ kind: 'reserved', category: 'Foul Language' })
+    expect(await resolveUsernameBlock(db, 'zxqwordextra', config)).toEqual({ kind: 'reserved', category: null })
   })
 
   it('does not cache older term data under a concurrently bumped version', async () => {
@@ -131,7 +163,7 @@ describe.skipIf(!sqliteAvailable())('resolveUsernameBlock', () => {
     }
     expect(await resolveUsernameBlock(wrapped, 'zxqwordextra', env(AI))).toEqual({ kind: 'clear' })
     const secondAI = ai(0.9)
-    expect(await resolveUsernameBlock(db, 'zxqwordextra', env(secondAI))).toEqual({ kind: 'reserved' })
+    expect(await resolveUsernameBlock(db, 'zxqwordextra', env(secondAI))).toEqual({ kind: 'reserved', category: 'slur' })
     expect(secondAI.run).toHaveBeenCalledTimes(1)
   })
 
@@ -140,7 +172,7 @@ describe.skipIf(!sqliteAvailable())('resolveUsernameBlock', () => {
     expect(await resolveUsernameBlock(db, 'zxqwordextra', env(AI), undefined, false)).toEqual({ kind: 'unavailable' })
     expect(AI.run).not.toHaveBeenCalled()
     await resolveUsernameBlock(db, 'zxqwordextra', env(AI))
-    expect(await resolveUsernameBlock(db, 'zxqwordextra', env(AI), undefined, false)).toEqual({ kind: 'reserved' })
+    expect(await resolveUsernameBlock(db, 'zxqwordextra', env(AI), undefined, false)).toEqual({ kind: 'reserved', category: 'slur' })
     expect(AI.run).toHaveBeenCalledTimes(1)
   })
 
@@ -207,7 +239,7 @@ describe.skipIf(!sqliteAvailable())('resolveUsernameBlock', () => {
       const flagged = (input as { state: { flagged_word: string } }).state.flagged_word
       return { model: 'clef', answers: { meant: { type: 'noul', noul: flagged === 'defg' ? 0.9 : 0.1 } } }
     })
-    expect(await resolveUsernameBlock(db, 'abcdefg', env({ run }))).toEqual({ kind: 'reserved' })
+    expect(await resolveUsernameBlock(db, 'abcdefg', env({ run }))).toEqual({ kind: 'reserved', category: 'slur' })
     expect(run).toHaveBeenCalledTimes(4)
   })
 
@@ -224,16 +256,16 @@ describe.skipIf(!sqliteAvailable())('resolveUsernameBlock', () => {
     await proposeBlockWord(db, 'zxqword', 0.9, 1)
     expect((await listPendingProposals(db))[0].affected_count).toBe(1)
     await approveProposal(db, 'zxqword', null, 2)
-    expect(await resolveUsernameBlock(db, 'aa-zxqword', env(AI))).toEqual({ kind: 'reserved' })
+    expect(await resolveUsernameBlock(db, 'aa-zxqword', env(AI))).toEqual({ kind: 'reserved', category: 'slur' })
     expect(AI.run).not.toHaveBeenCalled()
-    expect(await resolveUsernameBlock(db, 'zxqwordextra', env(AI))).toEqual({ kind: 'reserved' })
+    expect(await resolveUsernameBlock(db, 'zxqwordextra', env(AI))).toEqual({ kind: 'reserved', category: 'slur' })
     expect(AI.run).toHaveBeenCalledTimes(1)
   })
 
   it('uses digit substitution even on a row with the old option switched off', async () => {
     const { db, sqlite } = setup()
     sqlite.exec('UPDATE reserved_words SET match_leet = 0')
-    expect(await resolveUsernameBlock(db, 'aa-zxqw0rd', {})).toEqual({ kind: 'reserved' })
+    expect(await resolveUsernameBlock(db, 'aa-zxqw0rd', {})).toEqual({ kind: 'reserved', category: 'slur' })
   })
 
   it('counts with the expansion and repeat settings approval preserves on an existing word', async () => {
@@ -243,6 +275,6 @@ describe.skipIf(!sqliteAvailable())('resolveUsernameBlock', () => {
     await proposeBlockWord(db, 'zxqw0rd', 0.9, 1)
     expect((await listPendingProposals(db))[0].affected_count).toBe(1)
     await approveProposal(db, 'zxqw0rd', null, 2)
-    expect(await resolveUsernameBlock(db, 'aa-zxqword', {})).toEqual({ kind: 'reserved' })
+    expect(await resolveUsernameBlock(db, 'aa-zxqword', {})).toEqual({ kind: 'reserved', category: 'slur' })
   })
 })

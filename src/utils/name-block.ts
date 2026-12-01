@@ -2,7 +2,7 @@
 // ABOUTME: call out. Ambiguous names are judged once, then cached, and refused
 // ABOUTME: if the judgment cannot be made.
 
-import { classifyName, compileTerm, type ListedTerm } from './blocklist-match'
+import { classifyName, compileTerm, reportedCategory, type ListedTerm } from './blocklist-match'
 import { formatReading, readingsFor, type Reading } from './segment'
 import { getLexicon } from './lexicon'
 import { JudgmentUnavailable, JUDGMENT_POLICY, judgeIntent, judgeProposal, type JudgmentAI } from './judgment'
@@ -25,7 +25,7 @@ export interface BlockEnv {
 
 export type BlockOutcome =
   | { kind: 'clear' }
-  | { kind: 'reserved' }
+  | { kind: 'reserved'; category: string | null }
   | { kind: 'unavailable' }
 
 const DEFAULT_CALLS_PER_MINUTE = 30
@@ -55,6 +55,26 @@ function proposalCandidate(reading: Reading | null, flagged: string, listed: Set
     .filter((segment) => /^[a-z]{4,}$/.test(segment) && segment !== flagged && !listed.has(segment))
     .sort((a, b) => b.length - a.length)
   return candidates[0] ?? null
+}
+
+/**
+ * The category a reserved refusal can report for these terms, or null when it
+ * cannot be known. The label is the trimmed category the list stores. A
+ * deterministic block knows the terms that matched, but a cached verdict
+ * records only that judgment blocked the name, so a label is reported only
+ * when every term involved shares one category.
+ */
+function refusedCategory(words: string[], terms: ListedTerm[]): string | null {
+  let category: string | null = null
+  for (const word of words) {
+    const term = terms.find((item) => item.word === word)
+    if (!term) return null
+    const label = reportedCategory(term.category)
+    if (!label) return null
+    if (category === null) category = label
+    else if (category !== label) return null
+  }
+  return category
 }
 
 async function maybePropose(
@@ -100,7 +120,9 @@ export async function resolveUsernameBlock(
   const version = await getBlocklistVersion(db)
   const terms = await listReservedWordsForMatch(db)
   const classification = classifyName(canonical, terms)
-  if (classification.verdict === 'blocked') return { kind: 'reserved' }
+  if (classification.verdict === 'blocked') {
+    return { kind: 'reserved', category: refusedCategory(classification.blocked, terms) }
+  }
   if (classification.verdict === 'clear') return { kind: 'clear' }
 
   if (!env.AI || env.JUDGMENT_BLOCK_MIN === undefined || env.JUDGMENT_BLOCK_MIN.trim() === '') {
@@ -113,7 +135,11 @@ export async function resolveUsernameBlock(
   const policyKey = `${JUDGMENT_POLICY}:${threshold}`
 
   const cached = await getBlockVerdict(db, canonical, version, policyKey)
-  if (cached === 'blocked') return { kind: 'reserved' }
+  if (cached === 'blocked') {
+    // The cache does not say which embedded term was judged, so the refusal
+    // can name a category only when they all share one.
+    return { kind: 'reserved', category: refusedCategory(classification.embedded, terms) }
+  }
   if (cached === 'clear') return { kind: 'clear' }
   if (!allowJudgment) return { kind: 'unavailable' }
 
@@ -159,5 +185,9 @@ export async function resolveUsernameBlock(
   if (blocked && guilty) {
     await maybePropose(db, env, env.AI, guilty.reading, guilty.word, listed, clock)
   }
-  return blocked ? { kind: 'reserved' } : { kind: 'clear' }
+  // A live judgment knows the embedded term that crossed the threshold, so
+  // this refusal names its category; a cached one (above) usually cannot.
+  return blocked
+    ? { kind: 'reserved', category: guilty ? refusedCategory([guilty.word], terms) : null }
+    : { kind: 'clear' }
 }

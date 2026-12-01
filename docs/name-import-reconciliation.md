@@ -18,7 +18,14 @@ syncs a skipped assignment, and its JSON body carries a `code`:
 
 - `reserved`: the reserved-word list blocks the name. The import runs the same
   reserved-word check as a claim (each term's whole or token scope and
-  digit-for-letter respellings, plus a cached judgment verdict).
+  digit-for-letter respellings, plus a cached judgment verdict). The body also
+  carries `category`, the trimmed blocklist category of the term that refused
+  the name (for example `Hate Groups`), or `null` when no category can be
+  known: a cached judgment verdict records only that the name was blocked, so
+  a category is reported only when every term judged for the name shares one
+  label. Categories are moderator-entered free text, so a caller that exempts
+  a category must compare trimmed, case-insensitive labels and treat a
+  missing, null or unrecognized category as one it cannot exempt.
 - `unavailable`: the name contains an embedded word that needs the judgment
   check, and no verdict is cached for the current blocklist and judgment
   settings. The import never calls the judgment model, because bulk imports
@@ -69,7 +76,9 @@ exists; adding a suffix never rescues a prohibited requested name. Unavailable
 judgments refuse new assignments without calling the model. Pending account
 release and completed deletion still prevent allocation. A 409 reports
 `unavailable` when all alternatives are occupied or cannot be confirmed clear.
-The public claim API and legacy import requests keep their existing rules.
+A `reserved` answer reports the same `category` field as a non-allocating
+import, whichever name the policy refused. The public claim API and legacy
+import requests keep their existing rules.
 
 `scripts/import-vine-users.ts` now calls that endpoint for each assignment. It
 has no direct Fastly or Wrangler write path. Inject PostgreSQL credentials and,
