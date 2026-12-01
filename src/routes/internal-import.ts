@@ -6,11 +6,16 @@ import { validateUsername, validateAndNormalizePubkey, validateRelays, UsernameV
 import { reconcileUsernameFastly } from '../utils/username-fastly-reconcile'
 import type { FastlyEnv } from '../utils/fastly-sync'
 import { resolveUsernameBlock, type BlockEnv } from '../utils/name-block'
+import { reportedCategory } from '../utils/blocklist-match'
 import { getUsernameByName } from '../db/queries'
 import { allocateImportedName } from '../utils/import-name-allocation'
 
-const RESERVED = { ok: false, code: 'reserved', error: 'Name is reserved' } as const
 const TAKEN = { ok: false, code: 'taken', error: 'Name is taken, or the pubkey cannot receive an imported name' } as const
+// `category` is the blocklist category of the term that refused the name, so a
+// bulk importer can tell an ordinary reservation from a safety block. It is
+// null when no category can be known, e.g. behind a cached judgment verdict.
+const reservedResponse = (category: string | null) =>
+  ({ ok: false, code: 'reserved', error: 'Name is reserved', category })
 
 const internalImport = new Hono<{ Bindings: FastlyEnv & BlockEnv & { DB: D1Database; USERNAME_IMPORT_TOKEN?: string } }>()
 internalImport.use('/username/import', requireServiceToken('USERNAME_IMPORT_TOKEN', 'Username import'))
@@ -28,7 +33,7 @@ internalImport.post('/username/import', async (c) => {
     let assigned = canonical
     if (body.allocate === true) {
       const allocation = await allocateImportedName(c.env.DB, { display, canonical }, pubkey, body.relays ?? [], c.env, now)
-      if (allocation.kind === 'reserved') return c.json(RESERVED, 409)
+      if (allocation.kind === 'reserved') return c.json(reservedResponse(allocation.category), 409)
       if (allocation.kind === 'taken') return c.json(TAKEN, 409)
       if (allocation.kind === 'unavailable') return c.json({ ok: false, code: 'unavailable', error: 'No eligible name could be allocated' }, 409)
       assigned = allocation.name
@@ -48,7 +53,7 @@ internalImport.post('/username/import', async (c) => {
       // verdict comes back unavailable and is refused; the importer skips it.
       const block = await resolveUsernameBlock(c.env.DB, canonical, c.env, now, false)
       if (block.kind === 'reserved') {
-        return c.json(RESERVED, 409)
+        return c.json(reservedResponse(block.category), 409)
       }
       if (block.kind === 'unavailable') {
         return c.json({ ok: false, code: 'unavailable', error: 'Name cannot be confirmed clear without a judgment check' }, 409)
@@ -72,9 +77,9 @@ internalImport.post('/username/import', async (c) => {
         // Classification already blocks a term's own spelling, so the exact-match
         // guard fires for a term added after the check above read the list. That is
         // still a reserved refusal; every other refusal is taken.
-        const reserved = await c.env.DB.prepare('SELECT 1 FROM reserved_words WHERE word = ?').bind(canonical).first()
-        if (reserved) {
-          return c.json(RESERVED, 409)
+        const raced = await c.env.DB.prepare('SELECT category FROM reserved_words WHERE word = ?').bind(canonical).first<{ category: string }>()
+        if (raced) {
+          return c.json(reservedResponse(reportedCategory(raced.category)), 409)
         }
         return c.json(TAKEN, 409)
       }
