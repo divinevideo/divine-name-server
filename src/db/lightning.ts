@@ -1,6 +1,8 @@
 // ABOUTME: Queries for Lightning address registrations and the mint quotes issued for them.
 // ABOUTME: Quote rows are the only record of a payment until the recipient's wallet claims it.
 
+import type { Username } from './queries'
+
 export interface LightningWallet {
   pubkey: string
   mint_url: string
@@ -56,6 +58,20 @@ export async function deleteLightningWallet(db: D1Database, pubkey: string): Pro
   return (result.meta.changes ?? 0) > 0
 }
 
+/** Return a name only if exactly one row matches either lookup spelling. */
+export async function findUniqueLightningUsername(
+  db: D1Database,
+  rawName: string,
+  canonical: string | null
+): Promise<Username | null> {
+  const result = await db.prepare(
+    `SELECT * FROM usernames
+     WHERE username_canonical IN (?, ?) OR name IN (?, ?)
+     LIMIT 2`
+  ).bind(rawName.toLowerCase(), canonical, rawName, canonical).all<Username>()
+  return result.results.length === 1 ? result.results[0] : null
+}
+
 /** Quotes issued for a recipient since `since`, claimed or not: the rate-limit count. */
 export async function countMintQuotesSince(db: D1Database, pubkey: string, since: number): Promise<number> {
   const row = await db.prepare(
@@ -72,27 +88,38 @@ export async function countOpenMintQuotes(db: D1Database, pubkey: string): Promi
   return row?.count ?? 0
 }
 
-export async function insertMintQuote(
+export async function insertMintQuoteForActiveRegistration(
   db: D1Database,
   quote: {
     mintUrl: string
     quoteId: string
     pubkey: string
+    usernameId: number
     walletPubkey: string
     amountSats: number
     comment: string | null
     expiresAt: number
   },
   now: number
-): Promise<void> {
-  await db.prepare(
+): Promise<boolean> {
+  // Resolve and store in one write, rather than leaving a gap after a re-read.
+  // Account deletion can remove the registration while the mint is answering.
+  const result = await db.prepare(
     `INSERT INTO lightning_mint_quotes
        (mint_url, quote_id, pubkey, wallet_pubkey, amount_sats, comment, created_at, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?
+     WHERE EXISTS (
+       SELECT 1 FROM lightning_wallets
+       WHERE pubkey = ? AND mint_url = ? AND wallet_pubkey = ?
+     ) AND EXISTS (
+       SELECT 1 FROM usernames WHERE id = ? AND status = 'active' AND LOWER(pubkey) = ?
+     )`
   ).bind(
     quote.mintUrl, quote.quoteId, quote.pubkey, quote.walletPubkey,
-    quote.amountSats, quote.comment, now, quote.expiresAt
+    quote.amountSats, quote.comment, now, quote.expiresAt,
+    quote.pubkey, quote.mintUrl, quote.walletPubkey, quote.usernameId, quote.pubkey
   ).run()
+  return (result.meta.changes ?? 0) > 0
 }
 
 /** Position of one quote in a recipient's list, for reading the list in pages. */

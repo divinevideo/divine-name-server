@@ -4,13 +4,14 @@
 import { Hono, type Context } from 'hono'
 import { cors } from 'hono/cors'
 import { verifyNip98Event } from '../middleware/nip98'
-import { getUsernameByName, getUsernameByPubkey, type Username } from '../db/queries'
+import { getUsernameByPubkey } from '../db/queries'
 import {
   countMintQuotesSince,
   countOpenMintQuotes,
   deleteLightningWallet,
+  findUniqueLightningUsername,
   getLightningWallet,
-  insertMintQuote,
+  insertMintQuoteForActiveRegistration,
   listMintQuotes,
   markMintQuotesCollected,
   upsertLightningWallet,
@@ -94,7 +95,7 @@ function callbackBase(c: Ctx): string {
   return configured || new URL(c.req.url).origin
 }
 
-type Recipient = { handle: string; pubkey: string; wallet: LightningWallet }
+type Recipient = { handle: string; usernameId: number; pubkey: string; wallet: LightningWallet }
 
 /**
  * The username row an address name refers to, or null when there is none or
@@ -103,17 +104,13 @@ type Recipient = { handle: string; pubkey: string; wallet: LightningWallet }
  * Names are stored canonical, but imported older rows can hold characters
  * today's claim rules reject (underscores, dots) or a Unicode name that was
  * never converted to punycode. So a name is looked up both in canonical form
- * and as given. If those reach two different accounts, the spelling is
+ * and as given. If those match two different rows, the spelling is
  * ambiguous and it resolves to neither: a payment must not land in a wallet
  * the payer did not mean.
  */
-async function findUsernameForAddress(db: D1Database, rawName: string): Promise<Username | null> {
+async function findUsernameForAddress(db: D1Database, rawName: string) {
   if (!rawName || rawName.length > MAX_NAME_LENGTH) return null
-  const canonical = canonicalizeUsernameOrNull(rawName)
-  const byCanonical = canonical ? await getUsernameByName(db, canonical) : null
-  const byRaw = canonical === rawName ? byCanonical : await getUsernameByName(db, rawName)
-  if (byCanonical && byRaw && byCanonical.id !== byRaw.id) return null
-  return byCanonical ?? byRaw
+  return findUniqueLightningUsername(db, rawName, canonicalizeUsernameOrNull(rawName))
 }
 
 /**
@@ -133,7 +130,7 @@ async function resolveRecipient(c: Ctx, rawName: string, mints: string[]): Promi
   const wallet = await getLightningWallet(c.env.DB, pubkey)
   if (!wallet || !mints.includes(wallet.mint_url)) return null
 
-  return { handle: username.username_canonical || username.name, pubkey, wallet }
+  return { handle: username.username_canonical || username.name, usernameId: username.id, pubkey, wallet }
 }
 
 async function lightningAddressFor(c: Ctx, pubkey: string): Promise<string | null> {
@@ -306,15 +303,17 @@ lightningApi.get('/callback/:name', async (c) => {
     // Record before returning: an invoice the payer can pay but nobody can
     // find again would strand the payment at the mint.
     try {
-      await insertMintQuote(c.env.DB, {
+      const stored = await insertMintQuoteForActiveRegistration(c.env.DB, {
         mintUrl: recipient.wallet.mint_url,
         quoteId: quote.quoteId,
         pubkey: recipient.pubkey,
+        usernameId: recipient.usernameId,
         walletPubkey: recipient.wallet.wallet_pubkey,
         amountSats,
         comment: comment || null,
         expiresAt: quote.expiresAt,
       }, now)
+      if (!stored) return lnurlError(c, 404, 'This address cannot receive payments.')
     } catch (error) {
       console.error('Lightning quote could not be recorded:', error)
       return lnurlError(c, 502, 'Could not create an invoice right now. Try again shortly.')

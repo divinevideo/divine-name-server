@@ -273,6 +273,20 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       expect(fetchMock.mock.calls[0][1].body).not.toContain('private note')
     })
 
+    it('does not store or return a quote if the wallet is unregistered before the mint replies', async () => {
+      fetchMock.mockImplementationOnce(async () => {
+        const removed = await signed(alice, 'DELETE', `${API}/wallet`)
+        expect(removed.status).toBe(200)
+        return Response.json(goodQuote())
+      })
+
+      const res = await get(`${API}/callback/alice?amount=21000`)
+
+      expect(res.status).toBe(404)
+      expect(await res.json()).toMatchObject({ status: 'ERROR' })
+      expect(quoteRows()).toEqual([])
+    })
+
     it.each([
       ['is missing', ''],
       ['is not a number', '?amount=abc'],
