@@ -301,6 +301,15 @@ describe('fetchMintQuoteState', () => {
     expect(await fetchMintQuoteState(MINT, 'q1')).toBe('PAID')
   })
 
+  it.each([
+    ['a paid amount that is a string', { state: 'UNPAID', amount_paid: '21' }],
+    ['an issued amount that is a string', { state: 'UNPAID', amount_paid: 0, amount_issued: '0' }],
+    ['a paid amount that is null', { state: 'UNPAID', amount_paid: null }],
+  ])('returns null for %s rather than reading it as unpaid', async (_label, body) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify(body))))
+    expect(await fetchMintQuoteState(MINT, 'q1')).toBeNull()
+  })
+
   it('returns null when the mint cannot answer, so the caller keeps the row', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('gone', { status: 404 })))
     expect(await fetchMintQuoteState(MINT, 'q1')).toBeNull()

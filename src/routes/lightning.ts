@@ -4,7 +4,7 @@
 import { Hono, type Context } from 'hono'
 import { cors } from 'hono/cors'
 import { verifyNip98Event } from '../middleware/nip98'
-import { getUsernameByName, getUsernameByPubkey } from '../db/queries'
+import { getUsernameByName, getUsernameByPubkey, type Username } from '../db/queries'
 import {
   countMintQuotesSince,
   countOpenMintQuotes,
@@ -97,6 +97,26 @@ function callbackBase(c: Ctx): string {
 type Recipient = { handle: string; pubkey: string; wallet: LightningWallet }
 
 /**
+ * The username row an address name refers to, or null when there is none or
+ * when the answer is not unique.
+ *
+ * Names are stored canonical, but imported older rows can hold characters
+ * today's claim rules reject (underscores, dots) or a Unicode name that was
+ * never converted to punycode. So a name is looked up both in canonical form
+ * and as given. If those reach two different accounts, the spelling is
+ * ambiguous and it resolves to neither: a payment must not land in a wallet
+ * the payer did not mean.
+ */
+async function findUsernameForAddress(db: D1Database, rawName: string): Promise<Username | null> {
+  if (!rawName || rawName.length > MAX_NAME_LENGTH) return null
+  const canonical = canonicalizeUsernameOrNull(rawName)
+  const byCanonical = canonical ? await getUsernameByName(db, canonical) : null
+  const byRaw = canonical === rawName ? byCanonical : await getUsernameByName(db, rawName)
+  if (byCanonical && byRaw && byCanonical.id !== byRaw.id) return null
+  return byCanonical ?? byRaw
+}
+
+/**
  * The account behind an address and the wallet it registered, or null when the
  * address cannot take a payment right now. Every such case looks the same to a
  * payer, so a caller cannot tell an unknown name from one without a wallet.
@@ -104,13 +124,7 @@ type Recipient = { handle: string; pubkey: string; wallet: LightningWallet }
 async function resolveRecipient(c: Ctx, rawName: string, mints: string[]): Promise<Recipient | null> {
   if (mints.length === 0) return null
 
-  if (!rawName || rawName.length > MAX_NAME_LENGTH) return null
-  // Names are stored canonical, but imported older rows can hold characters
-  // today's claim rules reject (underscores, dots). Try canonical first, then
-  // the name as given, so every address the wallet API reports also resolves.
-  const canonical = canonicalizeUsernameOrNull(rawName)
-  let username = canonical ? await getUsernameByName(c.env.DB, canonical) : null
-  if (!username && canonical !== rawName) username = await getUsernameByName(c.env.DB, rawName)
+  const username = await findUsernameForAddress(c.env.DB, rawName)
   if (!username || username.status !== 'active' || !username.pubkey) return null
 
   // Registrations are keyed by the lowercase key NIP-98 verifies; older username
@@ -125,7 +139,11 @@ async function resolveRecipient(c: Ctx, rawName: string, mints: string[]): Promi
 async function lightningAddressFor(c: Ctx, pubkey: string): Promise<string | null> {
   const username = await getUsernameByPubkey(c.env.DB, pubkey)
   if (!username || username.status !== 'active') return null
-  return `${username.username_canonical || username.name}@${addressDomain(c)}`
+  // Report an address only if paying it would reach this same account.
+  const handle = username.username_canonical || username.name
+  const resolved = await findUsernameForAddress(c.env.DB, handle)
+  if (!resolved || resolved.id !== username.id) return null
+  return `${handle}@${addressDomain(c)}`
 }
 
 function walletResponse(wallet: LightningWallet) {

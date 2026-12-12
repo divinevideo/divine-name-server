@@ -157,9 +157,50 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       }
     )
 
-    it('does not query for an absurdly long name', async () => {
+    it('does not query the database for a name longer than any username can be', async () => {
+      const prepare = vi.spyOn(db, 'prepare')
       const res = await get(`https://divine.video/.well-known/lnurlp/${'a_'.repeat(200)}`)
       expect(res.status).toBe(404)
+      expect(prepare).not.toHaveBeenCalled()
+    })
+
+    describe('when one spelling could name two accounts', () => {
+      // An older row stores a Unicode name literally; another account holds the
+      // punycode form of the same name. Both exist without conflict in the table.
+      let legacy: TestSigner
+      let punycode: TestSigner
+
+      beforeEach(() => {
+        legacy = createTestSigner()
+        punycode = createTestSigner()
+        seedUsername(sqlite, { name: 'bücher', pubkey: legacy.pubkey })
+        seedUsername(sqlite, { name: 'xn--bcher-kva', pubkey: punycode.pubkey })
+        seedWallet(legacy.pubkey, WALLET_KEY)
+        seedWallet(punycode.pubkey, OTHER_WALLET_KEY)
+      })
+
+      it('refuses the ambiguous spelling instead of paying either account', async () => {
+        const lookup = await get(`https://divine.video/.well-known/lnurlp/${encodeURIComponent('bücher')}`)
+        expect(lookup.status).toBe(404)
+
+        const callback = await get(`${API}/callback/${encodeURIComponent('bücher')}?amount=21000`)
+        expect(callback.status).toBe(404)
+        expect(fetchMock).not.toHaveBeenCalled()
+      })
+
+      it('still resolves the unambiguous punycode spelling to its own account', async () => {
+        mintAnswers({ ...goodQuote('quote-puny'), pubkey: '02' + OTHER_WALLET_KEY })
+        const res = await get(`${API}/callback/xn--bcher-kva?amount=21000`)
+        expect(res.status).toBe(200)
+        expect(quoteRows().map(row => row.pubkey)).toEqual([punycode.pubkey])
+      })
+
+      it('reports an address only to the account that address would pay', async () => {
+        const forLegacy = await (await signed(legacy, 'GET', `${API}/wallet`)).json() as any
+        const forPunycode = await (await signed(punycode, 'GET', `${API}/wallet`)).json() as any
+        expect(forLegacy.lightning_address).toBeNull()
+        expect(forPunycode.lightning_address).toBe('xn--bcher-kva@divine.video')
+      })
     })
 
     it('answers on the names host and for a mixed-case name', async () => {

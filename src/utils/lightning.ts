@@ -287,6 +287,11 @@ export async function fetchMintQuoteState(mintUrl: string, quoteId: string): Pro
     return null
   }
 
+  // An amount field that is present but not a number is an answer this code
+  // cannot read. Treating it as zero could turn a paid quote into an unpaid one.
+  for (const amount of [body.amount_paid, body.amount_issued]) {
+    if (amount !== undefined && typeof amount !== 'number') return null
+  }
   const paid = typeof body.amount_paid === 'number' ? body.amount_paid : 0
   const issued = typeof body.amount_issued === 'number' ? body.amount_issued : 0
   if (body.state === 'ISSUED' || (paid > 0 && issued >= paid)) return 'ISSUED'
