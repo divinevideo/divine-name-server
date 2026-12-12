@@ -7,7 +7,7 @@ import { verifyNip98Event } from '../middleware/nip98'
 import { getUsernameByPubkey } from '../db/queries'
 import {
   countMintQuotesSince,
-  countOpenMintQuotes,
+  countPayableOpenMintQuotes,
   deleteLightningWallet,
   findUniqueLightningUsername,
   getLightningWallet,
@@ -39,13 +39,21 @@ export type LightningBindings = {
   // domain's /.well-known/lnurlp/ path.
   LIGHTNING_ADDRESS_DOMAIN?: string
   // Origin that reaches this Worker's /api routes, used for the callback URL.
-  // Defaults to the origin the lookup request arrived on, which is only right
-  // when that origin also routes /api/lightning/* here. Set it explicitly once
-  // the lookup is served on a domain whose other paths go elsewhere.
+  // Defaults to the origin the lookup request arrived on. That is right when
+  // whatever forwards the lookup here sends this Worker's own host name; set
+  // it explicitly otherwise.
   LIGHTNING_CALLBACK_BASE_URL?: string
   // Largest single payment accepted, in sats.
   LIGHTNING_MAX_SENDABLE_SATS?: string
+  // Rate limits on the invoice callback, per client address and per client
+  // address for one recipient. Optional: without them only the per-recipient
+  // limits below apply.
+  LIGHTNING_CALLBACK_IP_LIMITER?: RateLimiter
+  LIGHTNING_CALLBACK_RECIPIENT_LIMITER?: RateLimiter
 }
+
+/** The part of Cloudflare's rate limiting binding this code uses. */
+type RateLimiter = { limit(options: { key: string }): Promise<{ success: boolean }> }
 
 type Ctx = Context<{ Bindings: LightningBindings }>
 
@@ -53,11 +61,13 @@ const DEFAULT_ADDRESS_DOMAIN = 'divine.video'
 const DEFAULT_MAX_SENDABLE_SATS = 100_000
 const MIN_SENDABLE_SATS = 1
 const COMMENT_MAX_LENGTH = 140
-// Invoices one recipient can be issued in a rolling hour. Each one is a request
-// to a third-party mint made on an anonymous caller's behalf.
-const MAX_QUOTES_PER_HOUR = 100
-// Unclaimed quotes one recipient can accumulate before new invoices are refused.
-const MAX_OPEN_QUOTES = 1000
+// Invoices one recipient can be issued in a rolling hour, across all callers.
+// Each one is a request to a third-party mint made on an anonymous caller's
+// behalf. Set above what a single client address is allowed for one recipient
+// (see wrangler.toml), so one address cannot use up a recipient's allowance.
+const MAX_QUOTES_PER_HOUR = 400
+// Unclaimed, still-payable quotes one recipient can have at once.
+const MAX_PAYABLE_OPEN_QUOTES = 500
 // Longest username the claim rules allow; bounds the lookup of names they would reject.
 const MAX_NAME_LENGTH = 63
 const QUOTE_LIST_LIMIT = 200
@@ -98,19 +108,31 @@ function callbackBase(c: Ctx): string {
 type Recipient = { handle: string; usernameId: number; pubkey: string; wallet: LightningWallet }
 
 /**
- * The username row an address name refers to, or null when there is none or
- * when the answer is not unique.
+ * The one active account an address name refers to, or null when there is none
+ * or more than one.
  *
  * Names are stored canonical, but imported older rows can hold characters
  * today's claim rules reject (underscores, dots) or a Unicode name that was
- * never converted to punycode. So a name is looked up both in canonical form
- * and as given. If those match two different rows, the spelling is
- * ambiguous and it resolves to neither: a payment must not land in a wallet
- * the payer did not mean.
+ * never converted to punycode. So a name is matched both in canonical form and
+ * as given, against active accounts only. If that matches more than one, the
+ * spelling is ambiguous and resolves to neither: a payment must not land in a
+ * wallet the payer did not mean. Rows that are not active accounts (a
+ * reservation, a released name) cannot make a name ambiguous.
  */
 async function findUsernameForAddress(db: D1Database, rawName: string) {
   if (!rawName || rawName.length > MAX_NAME_LENGTH) return null
   return findUniqueLightningUsername(db, rawName, canonicalizeUsernameOrNull(rawName))
+}
+
+/** True unless the limiter says this key is over its limit. A limiter that fails does not block payments. */
+async function withinRateLimit(limiter: RateLimiter | undefined, key: string): Promise<boolean> {
+  if (!limiter) return true
+  try {
+    return (await limiter.limit({ key })).success
+  } catch (error) {
+    console.error('Lightning rate limiter failed:', error)
+    return true
+  }
 }
 
 /**
@@ -283,10 +305,21 @@ lightningApi.get('/callback/:name', async (c) => {
     const comment = c.req.query('comment') ?? ''
     if ([...comment].length > COMMENT_MAX_LENGTH) return lnurlError(c, 400, 'comment is too long.')
 
+    // Per client address first, overall and for this recipient, so one address
+    // cannot spend a recipient's allowance or lean on the mint. Then the
+    // per-recipient limits, which hold whatever the caller's address.
+    const client = c.req.header('CF-Connecting-IP') || 'unknown'
+    if (
+      !(await withinRateLimit(c.env.LIGHTNING_CALLBACK_IP_LIMITER, client)) ||
+      !(await withinRateLimit(c.env.LIGHTNING_CALLBACK_RECIPIENT_LIMITER, `${recipient.pubkey}:${client}`))
+    ) {
+      return lnurlError(c, 429, 'Too many invoices requested. Try again in a minute.')
+    }
+
     const now = Math.floor(Date.now() / 1000)
     if (
       await countMintQuotesSince(c.env.DB, recipient.pubkey, now - 3600) >= MAX_QUOTES_PER_HOUR ||
-      await countOpenMintQuotes(c.env.DB, recipient.pubkey) >= MAX_OPEN_QUOTES
+      await countPayableOpenMintQuotes(c.env.DB, recipient.pubkey, now) >= MAX_PAYABLE_OPEN_QUOTES
     ) {
       return lnurlError(c, 429, 'Too many invoices requested for this address. Try again later.')
     }

@@ -302,6 +302,21 @@ describe('fetchMintQuoteState', () => {
   })
 
   it.each([
+    ['ISSUED', { state: 'ISSUED', amount_paid: null }],
+    ['PAID', { state: 'PAID', amount_paid: '21', amount_issued: 'none' }],
+  ])('believes an explicit %s state even when the amounts beside it are unreadable', async (state, body) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify(body))))
+    expect(await fetchMintQuoteState(MINT, 'q1')).toBe(state)
+  })
+
+  it('reads amounts as issued when everything paid has been issued', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ state: 'UNPAID', amount_paid: 21, amount_issued: 21 }))
+    ))
+    expect(await fetchMintQuoteState(MINT, 'q1')).toBe('ISSUED')
+  })
+
+  it.each([
     ['a paid amount that is a string', { state: 'UNPAID', amount_paid: '21' }],
     ['an issued amount that is a string', { state: 'UNPAID', amount_paid: 0, amount_issued: '0' }],
     ['a paid amount that is null', { state: 'UNPAID', amount_paid: null }],

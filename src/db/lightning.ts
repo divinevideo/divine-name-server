@@ -58,7 +58,12 @@ export async function deleteLightningWallet(db: D1Database, pubkey: string): Pro
   return (result.meta.changes ?? 0) > 0
 }
 
-/** Return a name only if exactly one row matches either lookup spelling. */
+/**
+ * The one active account a name refers to, in canonical form or as given, or
+ * null when no active account matches or more than one does. Rows that are not
+ * active accounts (a reservation, a released name) are not candidates, so they
+ * cannot make an existing account's name ambiguous.
+ */
 export async function findUniqueLightningUsername(
   db: D1Database,
   rawName: string,
@@ -66,7 +71,8 @@ export async function findUniqueLightningUsername(
 ): Promise<Username | null> {
   const result = await db.prepare(
     `SELECT * FROM usernames
-     WHERE username_canonical IN (?, ?) OR name IN (?, ?)
+     WHERE status = 'active' AND pubkey IS NOT NULL
+       AND (username_canonical IN (?, ?) OR name IN (?, ?))
      LIMIT 2`
   ).bind(rawName.toLowerCase(), canonical, rawName, canonical).all<Username>()
   return result.results.length === 1 ? result.results[0] : null
@@ -80,11 +86,18 @@ export async function countMintQuotesSince(db: D1Database, pubkey: string, since
   return row?.count ?? 0
 }
 
-/** Quotes a recipient has not yet reported claimed. */
-export async function countOpenMintQuotes(db: D1Database, pubkey: string): Promise<number> {
+/**
+ * Unclaimed quotes for a recipient whose invoice can still be paid.
+ *
+ * Expired ones are left out on purpose: they are dead weight waiting for the
+ * cleanup, and counting them would let a burst of unpaid invoices block an
+ * address long after the burst ended.
+ */
+export async function countPayableOpenMintQuotes(db: D1Database, pubkey: string, now: number): Promise<number> {
   const row = await db.prepare(
-    'SELECT COUNT(*) AS count FROM lightning_mint_quotes WHERE pubkey = ? AND collected_at IS NULL'
-  ).bind(pubkey).first<{ count: number }>()
+    `SELECT COUNT(*) AS count FROM lightning_mint_quotes
+     WHERE pubkey = ? AND collected_at IS NULL AND COALESCE(expires_at, created_at + 3600) > ?`
+  ).bind(pubkey, now).first<{ count: number }>()
   return row?.count ?? 0
 }
 
@@ -225,10 +238,19 @@ export async function deleteCollectedMintQuotesBefore(db: D1Database, collectedB
   return result.meta.changes ?? 0
 }
 
-/** Remove everything held for an account that has been deleted. */
-export async function deleteLightningDataForPubkey(db: D1Database, pubkey: string): Promise<void> {
+/**
+ * What account deletion removes: the registration, so the address stops
+ * resolving, and the record of quotes already claimed.
+ *
+ * Unclaimed quotes stay. One of them may hold a payment, and the account's key
+ * can still list and claim it without a username. Their payer comments are
+ * cleared, since nothing needs them any more. The hourly cleanup then removes
+ * each one its mint reports unpaid, leaving only quotes that were actually paid.
+ */
+export async function deleteLightningRegistrationForPubkey(db: D1Database, pubkey: string): Promise<void> {
   await db.batch([
     db.prepare('DELETE FROM lightning_wallets WHERE pubkey = ?').bind(pubkey),
-    db.prepare('DELETE FROM lightning_mint_quotes WHERE pubkey = ?').bind(pubkey),
+    db.prepare('DELETE FROM lightning_mint_quotes WHERE pubkey = ? AND collected_at IS NOT NULL').bind(pubkey),
+    db.prepare('UPDATE lightning_mint_quotes SET comment = NULL WHERE pubkey = ? AND collected_at IS NULL').bind(pubkey),
   ])
 }

@@ -14,8 +14,8 @@ import { LightningConfigError, fetchMintQuoteState, parseAllowedMints, type Mint
 export const UNPAID_QUOTE_GRACE_SECONDS = 24 * 60 * 60
 /** How long a claimed quote is kept, in case the client reported it by mistake. */
 export const COLLECTED_QUOTE_RETENTION_SECONDS = 30 * 24 * 60 * 60
-/** Mint requests per run. Each can wait on a slow mint, and the cron also reconciles Fastly. */
-const DEFAULT_CHECK_LIMIT = 20
+/** Mint requests per run. Each can wait up to eight seconds on a slow mint. */
+const DEFAULT_CHECK_LIMIT = 50
 
 export interface LightningPruneResult {
   collectedDeleted: number

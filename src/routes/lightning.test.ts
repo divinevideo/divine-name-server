@@ -52,14 +52,15 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
 
   function seedQuote(row: {
     quoteId: string; pubkey: string; createdAt?: number; collectedAt?: number | null; amount?: number
+    expiresAt?: number; comment?: string | null
   }) {
     sqlite.prepare(
       `INSERT INTO lightning_mint_quotes
          (mint_url, quote_id, pubkey, wallet_pubkey, amount_sats, comment, created_at, expires_at, collected_at)
-       VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
-      MINT, row.quoteId, row.pubkey, WALLET_KEY, row.amount ?? 21,
-      row.createdAt ?? 1000, (row.createdAt ?? 1000) + 600, row.collectedAt ?? null
+      MINT, row.quoteId, row.pubkey, WALLET_KEY, row.amount ?? 21, row.comment ?? null,
+      row.createdAt ?? 1000, row.expiresAt ?? (row.createdAt ?? 1000) + 600, row.collectedAt ?? null
     )
   }
 
@@ -195,12 +196,39 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
         expect(quoteRows().map(row => row.pubkey)).toEqual([punycode.pubkey])
       })
 
+      it('is not made ambiguous by a row that is not an active account', async () => {
+        // The other row keeps its owner's key but is no longer an active account
+        // (released, revoked, or still only a reservation). It must not switch
+        // off the older account's address.
+        sqlite.prepare("UPDATE usernames SET status = 'revoked' WHERE name = 'xn--bcher-kva'").run()
+
+        const lookup = await get(`https://divine.video/.well-known/lnurlp/${encodeURIComponent('bücher')}`)
+        expect(lookup.status).toBe(200)
+        const forLegacy = await (await signed(legacy, 'GET', `${API}/wallet`)).json() as any
+        expect(forLegacy.lightning_address).toBe('bücher@divine.video')
+        expect((await get('https://divine.video/.well-known/lnurlp/xn--bcher-kva')).status).toBe(404)
+      })
+
       it('reports an address only to the account that address would pay', async () => {
         const forLegacy = await (await signed(legacy, 'GET', `${API}/wallet`)).json() as any
         const forPunycode = await (await signed(punycode, 'GET', `${API}/wallet`)).json() as any
         expect(forLegacy.lightning_address).toBeNull()
         expect(forPunycode.lightning_address).toBe('xn--bcher-kva@divine.video')
       })
+    })
+
+    it('refuses a spelling that matches two active accounts through a single form of the name', async () => {
+      // Two older rows that differ only in the case of a non-ASCII letter.
+      const upper = createTestSigner()
+      const lower = createTestSigner()
+      seedUsername(sqlite, { name: 'Über', canonical: 'Über', pubkey: upper.pubkey })
+      seedUsername(sqlite, { name: 'über', canonical: 'über', pubkey: lower.pubkey })
+      seedWallet(upper.pubkey, WALLET_KEY)
+      seedWallet(lower.pubkey, OTHER_WALLET_KEY)
+
+      expect((await get(`https://divine.video/.well-known/lnurlp/${encodeURIComponent('Über')}`)).status).toBe(404)
+      const forUpper = await (await signed(upper, 'GET', `${API}/wallet`)).json() as any
+      expect(forUpper.lightning_address).toBeNull()
     })
 
     it('answers on the names host and for a mixed-case name', async () => {
@@ -362,9 +390,9 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       expect((await res.json() as any).status).toBe('ERROR')
     })
 
-    it('stops issuing invoices for a recipient after 100 in an hour', async () => {
+    it('stops issuing invoices for a recipient after 400 in an hour', async () => {
       const now = Math.floor(Date.now() / 1000)
-      for (let i = 0; i < 100; i++) {
+      for (let i = 0; i < 400; i++) {
         seedQuote({ quoteId: `recent-${i}`, pubkey: alice.pubkey, createdAt: now - 60, collectedAt: now - 30 })
       }
 
@@ -375,20 +403,98 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       expect(fetchMock).not.toHaveBeenCalled()
     })
 
+    it('still issues the 400th invoice of the hour', async () => {
+      const now = Math.floor(Date.now() / 1000)
+      for (let i = 0; i < 399; i++) {
+        seedQuote({ quoteId: `recent-${i}`, pubkey: alice.pubkey, createdAt: now - 60, collectedAt: now - 30 })
+      }
+      mintAnswers(goodQuote())
+      expect((await get(`${API}/callback/alice?amount=21000`)).status).toBe(200)
+    })
+
     it('does not count invoices older than an hour toward the limit', async () => {
       const now = Math.floor(Date.now() / 1000)
-      for (let i = 0; i < 100; i++) {
+      for (let i = 0; i < 400; i++) {
         seedQuote({ quoteId: `old-${i}`, pubkey: alice.pubkey, createdAt: now - 7200, collectedAt: now - 7000 })
       }
       mintAnswers(goodQuote())
       expect((await get(`${API}/callback/alice?amount=21000`)).status).toBe(200)
     })
 
-    it('stops issuing invoices while a recipient has 1000 unclaimed ones', async () => {
-      for (let i = 0; i < 1000; i++) seedQuote({ quoteId: `open-${i}`, pubkey: alice.pubkey, createdAt: 1000 + i })
+    it('stops issuing invoices while a recipient has 500 unclaimed ones that can still be paid', async () => {
+      const now = Math.floor(Date.now() / 1000)
+      // Older than the hourly window, so only the open-quote limit is in play.
+      for (let i = 0; i < 500; i++) {
+        seedQuote({ quoteId: `open-${i}`, pubkey: alice.pubkey, createdAt: now - 7200, expiresAt: now + 600 })
+      }
       const res = await get(`${API}/callback/alice?amount=21000`)
       expect(res.status).toBe(429)
       expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it('is not blocked by unclaimed invoices that have expired', async () => {
+      const now = Math.floor(Date.now() / 1000)
+      for (let i = 0; i < 600; i++) {
+        seedQuote({ quoteId: `dead-${i}`, pubkey: alice.pubkey, createdAt: now - 7200, expiresAt: now - 3600 })
+      }
+      mintAnswers(goodQuote())
+      expect((await get(`${API}/callback/alice?amount=21000`)).status).toBe(200)
+    })
+
+    describe('per-client rate limits', () => {
+      const limiter = (success: boolean) => ({ limit: vi.fn().mockResolvedValue({ success }) })
+      const callback = (e: Env, ip = '203.0.113.7') => worker.fetch(
+        new Request(`${API}/callback/alice?amount=21000`, { headers: { 'CF-Connecting-IP': ip } }), env(e), ctx
+      )
+
+      it('refuses a client address that is over its overall limit, before any mint request', async () => {
+        const ipLimiter = limiter(false)
+        const res = await callback({ LIGHTNING_CALLBACK_IP_LIMITER: ipLimiter })
+
+        expect(res.status).toBe(429)
+        expect((await res.json() as any).status).toBe('ERROR')
+        expect(ipLimiter.limit).toHaveBeenCalledExactlyOnceWith({ key: '203.0.113.7' })
+        expect(fetchMock).not.toHaveBeenCalled()
+        expect(quoteRows()).toEqual([])
+      })
+
+      it('refuses a client address that is over its limit for this recipient', async () => {
+        const recipientLimiter = limiter(false)
+        const res = await callback({
+          LIGHTNING_CALLBACK_IP_LIMITER: limiter(true),
+          LIGHTNING_CALLBACK_RECIPIENT_LIMITER: recipientLimiter,
+        })
+
+        expect(res.status).toBe(429)
+        expect(recipientLimiter.limit).toHaveBeenCalledExactlyOnceWith({ key: `${alice.pubkey}:203.0.113.7` })
+        expect(fetchMock).not.toHaveBeenCalled()
+      })
+
+      it('issues the invoice when both limits allow it', async () => {
+        mintAnswers(goodQuote())
+        const res = await callback({
+          LIGHTNING_CALLBACK_IP_LIMITER: limiter(true),
+          LIGHTNING_CALLBACK_RECIPIENT_LIMITER: limiter(true),
+        })
+        expect(res.status).toBe(200)
+      })
+
+      it('does not spend a limit on a request it would refuse anyway', async () => {
+        const ipLimiter = limiter(true)
+        const res = await worker.fetch(
+          new Request(`${API}/callback/alice?amount=21500`, { headers: { 'CF-Connecting-IP': '203.0.113.7' } }),
+          env({ LIGHTNING_CALLBACK_IP_LIMITER: ipLimiter }), ctx
+        )
+        expect(res.status).toBe(400)
+        expect(ipLimiter.limit).not.toHaveBeenCalled()
+      })
+
+      it('keeps issuing invoices when the limiter itself fails', async () => {
+        mintAnswers(goodQuote())
+        const broken = { limit: vi.fn().mockRejectedValue(new Error('limiter unavailable')) }
+        const res = await callback({ LIGHTNING_CALLBACK_IP_LIMITER: broken })
+        expect(res.status).toBe(200)
+      })
     })
 
     it('returns an LNURL error for a name with no wallet, and when the feature is off', async () => {

@@ -287,15 +287,18 @@ export async function fetchMintQuoteState(mintUrl: string, quoteId: string): Pro
     return null
   }
 
-  // An amount field that is present but not a number is an answer this code
-  // cannot read. Treating it as zero could turn a paid quote into an unpaid one.
+  // A state that says money moved is believed as it stands.
+  if (body.state === 'ISSUED') return 'ISSUED'
+  if (body.state === 'PAID') return 'PAID'
+  // Past this point the answer can only be "unpaid", "paid by amount" or
+  // unknown. An amount field that is present but not a number is one this code
+  // cannot read, and treating it as zero could turn a paid quote into an unpaid one.
   for (const amount of [body.amount_paid, body.amount_issued]) {
     if (amount !== undefined && typeof amount !== 'number') return null
   }
   const paid = typeof body.amount_paid === 'number' ? body.amount_paid : 0
   const issued = typeof body.amount_issued === 'number' ? body.amount_issued : 0
-  if (body.state === 'ISSUED' || (paid > 0 && issued >= paid)) return 'ISSUED'
-  if (body.state === 'PAID' || paid > 0) return 'PAID'
+  if (paid > 0) return issued >= paid ? 'ISSUED' : 'PAID'
   if (body.state === 'UNPAID') return 'UNPAID'
   return null
 }
