@@ -677,12 +677,20 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
 
     it('leaves the name active when Lightning data cannot be removed, so a retry removes both', async () => {
       seedWallet(alice.pubkey)
-      sqlite.exec('DROP TABLE lightning_mint_quotes')
+      seedQuote({ quoteId: 'unclaimed', pubkey: alice.pubkey })
+      sqlite.exec('ALTER TABLE lightning_mint_quotes RENAME TO lightning_mint_quotes_away')
 
-      const res = await signed(alice, 'POST', RELEASE, { name: 'alice' })
+      const failed = await signed(alice, 'POST', RELEASE, { name: 'alice' })
 
-      expect(res.status).toBe(500)
+      expect(failed.status).toBe(500)
       expect(statusOf('alice')).toBe('active')
+
+      sqlite.exec('ALTER TABLE lightning_mint_quotes_away RENAME TO lightning_mint_quotes')
+      const retried = await signed(alice, 'POST', RELEASE, { name: 'alice' })
+
+      expect(retried.status).toBe(200)
+      expect(statusOf('alice')).toBe('burned')
+      expect(lightningRowsFor(alice.pubkey)).toEqual({ wallets: 0, quotes: 0 })
     })
 
     it('leaves Lightning data alone when the caller names a username it does not own', async () => {
