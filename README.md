@@ -337,7 +337,7 @@ Rules worth knowing:
 - A request to a mint never follows a redirect; a redirect is treated as a failed request.
 - A client should read every page of `/api/lightning/quotes`, not only the first: unpaid invoices that anyone can request sort ahead of a later paid one. `next_cursor` is URL-safe and can be placed in the query as it is; the NIP-98 event's `u` tag must be the full URL including that query. A quote created while a client is partway through the pages can be missed on that pass and appears on the next one, so a client should list again later rather than treat one pass as final.
 - The two writes require the NIP-98 `payload` tag, so the signature commits to the body.
-- A recipient can be issued at most 100 invoices in a rolling hour and can hold at most 1000 unclaimed quotes; past either limit the callback answers 429. These bound database growth and requests to the mint. They are checked before the insert without a lock, so concurrent requests can overshoot them slightly.
+- A recipient can be issued at most 100 invoices in a rolling hour and can hold at most 1000 unclaimed quotes; past either limit the callback answers 429. These bound database growth. They count invoices issued, not requests made: a callback whose mint request fails, or whose answer fails a check, records nothing and counts toward neither limit, so they do not bound requests to the mint. They are checked before the insert without a lock, so concurrent requests can overshoot them slightly.
 - `wallet_pubkey` on a quote is the key it was locked to when it was issued. After a member re-registers with a different key, older quotes still need the older key.
 
 Known limits:
