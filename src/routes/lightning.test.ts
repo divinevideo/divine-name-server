@@ -642,6 +642,60 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
     })
   })
 
+  // TODO(#78): delete this block with the legacy endpoint.
+  describe('legacy account deletion (POST /api/username/release)', () => {
+    const RELEASE = 'https://names.divine.video/api/username/release'
+
+    function lightningRowsFor(pubkey: string) {
+      return {
+        wallets: (sqlite.prepare('SELECT COUNT(*) AS n FROM lightning_wallets WHERE pubkey = ?').get(pubkey) as any).n,
+        quotes: (sqlite.prepare('SELECT COUNT(*) AS n FROM lightning_mint_quotes WHERE pubkey = ?').get(pubkey) as any).n,
+      }
+    }
+
+    function statusOf(name: string) {
+      return (sqlite.prepare('SELECT status FROM usernames WHERE username_canonical = ?').get(name) as any).status
+    }
+
+    it('removes the account\'s registration and every quote, and nobody else\'s', async () => {
+      const bob = createTestSigner()
+      seedUsername(sqlite, { name: 'bob', pubkey: bob.pubkey })
+      seedWallet(alice.pubkey)
+      seedWallet(bob.pubkey)
+      seedQuote({ quoteId: 'unclaimed', pubkey: alice.pubkey })
+      seedQuote({ quoteId: 'claimed', pubkey: alice.pubkey, collectedAt: 2000 })
+      seedQuote({ quoteId: 'bobs', pubkey: bob.pubkey })
+
+      const res = await signed(alice, 'POST', RELEASE, { name: 'alice' })
+
+      expect(res.status).toBe(200)
+      expect(await res.json()).toMatchObject({ released: true, status: 'burned' })
+      expect(statusOf('alice')).toBe('burned')
+      expect(lightningRowsFor(alice.pubkey)).toEqual({ wallets: 0, quotes: 0 })
+      expect(lightningRowsFor(bob.pubkey)).toEqual({ wallets: 1, quotes: 1 })
+    })
+
+    it('leaves the name active when Lightning data cannot be removed, so a retry removes both', async () => {
+      seedWallet(alice.pubkey)
+      sqlite.exec('DROP TABLE lightning_mint_quotes')
+
+      const res = await signed(alice, 'POST', RELEASE, { name: 'alice' })
+
+      expect(res.status).toBe(500)
+      expect(statusOf('alice')).toBe('active')
+    })
+
+    it('leaves Lightning data alone when the caller names a username it does not own', async () => {
+      seedWallet(alice.pubkey)
+      seedQuote({ quoteId: 'unclaimed', pubkey: alice.pubkey })
+
+      const res = await signed(alice, 'POST', RELEASE, { name: 'someone-else' })
+
+      expect(res.status).toBe(403)
+      expect(lightningRowsFor(alice.pubkey)).toEqual({ wallets: 1, quotes: 1 })
+    })
+  })
+
   it('answers a browser preflight for the signed endpoints', async () => {
     const res = await worker.fetch(new Request(`${API}/wallet`, {
       method: 'OPTIONS',

@@ -225,7 +225,7 @@ The deletion coordinator uses `Authorization: Bearer <DELETION_COORDINATOR_TOKEN
 - `POST /api/internal/username/release/rollback` accepts `{ "attempt_id": "..." }`, restores the pending-release name to `active`, and cancels the attempt. It also succeeds idempotently when the same owner and name were already restored by cancellation or the 72h expiry sweeper. `409` with `attempt_finalized` once finalization has completed, or `attempt_conflict` for another incompatible state.
 - `POST /api/internal/username/release/finalize` accepts `{ "attempt_id": "..." }`, returns protected words to the reserve, and places other names on a one-year hold. `409` with `attempt_expired` past the recovery deadline, `attempt_cancelled` once it was rolled back, or `attempt_conflict` when the name is no longer `pending-release`.
 
-The legacy `POST /api/username/release` compatibility endpoint still performs an immediate permanent burn for clients that have not migrated to the recoverable lifecycle. Its removal is tracked by `TODO(#78)` in the route.
+The legacy `POST /api/username/release` compatibility endpoint still performs an immediate permanent burn for clients that have not migrated to the recoverable lifecycle. Like finalize, it also removes the account's Lightning address data. Its removal is tracked by `TODO(#78)` in the route.
 
 Set the credential with `wrangler secret put DELETION_COORDINATOR_TOKEN`; it is intentionally separate from `ATPROTO_SYNC_TOKEN`.
 
