@@ -232,6 +232,15 @@ describe('requestLockedMintQuote', () => {
     }
   })
 
+  it.each([
+    ['null', 'null'],
+    ['a string', '"quote"'],
+    ['an array', '[]'],
+  ])('reports a JSON body that is %s as a failed request', async (_label, json) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(json)))
+    await expect(requestLockedMintQuote(MINT, VALID_X, 21)).rejects.toThrow(MintRequestError)
+  })
+
   it('reports a mint error status as a failed request', async () => {
     stubMint({ detail: 'nope' }, { status: 500 })
     await expect(requestLockedMintQuote(MINT, VALID_X, 21)).rejects.toThrow(MintRequestError)
@@ -303,6 +312,11 @@ describe('fetchMintQuoteState', () => {
       new Response(null, { status: 307, headers: { Location: 'https://elsewhere.example.com/' } })
     ))
     expect(await fetchMintQuoteState(MINT, 'q1')).toBeNull()
+
+    for (const json of ['null', '"UNPAID"', '[]', '42']) {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(json)))
+      expect(await fetchMintQuoteState(MINT, 'q1')).toBeNull()
+    }
 
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ state: 'WEIRD' }))))
     expect(await fetchMintQuoteState(MINT, 'q1')).toBeNull()

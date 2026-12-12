@@ -57,6 +57,8 @@ const COMMENT_MAX_LENGTH = 140
 const MAX_QUOTES_PER_HOUR = 100
 // Unclaimed quotes one recipient can accumulate before new invoices are refused.
 const MAX_OPEN_QUOTES = 1000
+// Longest username the claim rules allow; bounds the lookup of names they would reject.
+const MAX_NAME_LENGTH = 63
 const QUOTE_LIST_LIMIT = 200
 const COLLECT_BATCH_LIMIT = 200
 
@@ -102,9 +104,13 @@ type Recipient = { handle: string; pubkey: string; wallet: LightningWallet }
 async function resolveRecipient(c: Ctx, rawName: string, mints: string[]): Promise<Recipient | null> {
   if (mints.length === 0) return null
 
+  if (!rawName || rawName.length > MAX_NAME_LENGTH) return null
+  // Names are stored canonical, but imported older rows can hold characters
+  // today's claim rules reject (underscores, dots). Try canonical first, then
+  // the name as given, so every address the wallet API reports also resolves.
   const canonical = canonicalizeUsernameOrNull(rawName)
-  if (!canonical) return null
-  const username = await getUsernameByName(c.env.DB, canonical)
+  let username = canonical ? await getUsernameByName(c.env.DB, canonical) : null
+  if (!username && canonical !== rawName) username = await getUsernameByName(c.env.DB, rawName)
   if (!username || username.status !== 'active' || !username.pubkey) return null
 
   // Registrations are keyed by the lowercase key NIP-98 verifies; older username

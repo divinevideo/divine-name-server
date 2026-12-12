@@ -192,6 +192,10 @@ async function mintFetch(url: string, init: RequestInit = {}): Promise<Response>
 /** Printable ASCII without spaces, at most 255 characters. */
 const QUOTE_ID_PATTERN = /^[\x21-\x7e]{1,255}$/
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
 export interface LockedMintQuote {
   quoteId: string
   invoice: string
@@ -229,7 +233,9 @@ export async function requestLockedMintQuote(
 
   let body: { quote?: unknown; request?: unknown; expiry?: unknown; pubkey?: unknown }
   try {
-    body = await response.json()
+    const parsed: unknown = await response.json()
+    if (!isRecord(parsed)) throw new Error('not an object')
+    body = parsed
   } catch {
     throw new MintRequestError('Mint returned an unreadable quote')
   }
@@ -273,7 +279,10 @@ export async function fetchMintQuoteState(mintUrl: string, quoteId: string): Pro
   try {
     const response = await mintFetch(`${mintUrl}/v1/mint/quote/bolt11/${encodeURIComponent(quoteId)}`)
     if (!response.ok) return null
-    body = await response.json()
+    const parsed: unknown = await response.json()
+    // JSON that is not an object (a mint answering `null`) is no answer at all.
+    if (!isRecord(parsed)) return null
+    body = parsed
   } catch {
     return null
   }

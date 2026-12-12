@@ -100,6 +100,37 @@ describe.skipIf(!sqliteAvailable())('pruneLightningQuotes', () => {
     expect(rows()['unknown']).toBeDefined()
   })
 
+  it('keeps a quote, and moves on, when the mint answers with JSON that is not an object', async () => {
+    seed({ id: 'null-answer', createdAt: 1 })
+    seed({ id: 'never-paid', createdAt: 2 })
+    states['null-answer'] = null
+    states['never-paid'] = { state: 'UNPAID' }
+
+    const result = await pruneLightningQuotes(env(), NOW)
+
+    expect(result).toEqual({ collectedDeleted: 0, unpaidDeleted: 1, markedIssued: 0, kept: 1 })
+    expect(rows()).toEqual({ 'null-answer': { collected_at: null, checked_at: NOW } })
+  })
+
+  it('keeps one quote whose check throws, sends it to the back of the queue, and still handles the rest', async () => {
+    seed({ id: 'throws', createdAt: 1 })
+    seed({ id: 'never-paid', createdAt: 2 })
+    states['never-paid'] = { state: 'UNPAID' }
+    const answer = fetchMock.getMockImplementation() as (url: string) => Promise<Response>
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.endsWith('/throws')) {
+        // Stands in for any failure the state check does not anticipate.
+        return { ok: true, json: async () => ({ get state(): string { throw new Error('unexpected') } }) }
+      }
+      return answer(url)
+    })
+
+    const result = await pruneLightningQuotes(env(), NOW)
+
+    expect(result).toEqual({ collectedDeleted: 0, unpaidDeleted: 1, markedIssued: 0, kept: 1 })
+    expect(rows()).toEqual({ throws: { collected_at: null, checked_at: NOW } })
+  })
+
   it('marks a quote claimed when the mint has already issued its ecash', async () => {
     seed({ id: 'minted-unreported' })
     states['minted-unreported'] = { state: 'ISSUED' }

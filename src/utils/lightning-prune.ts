@@ -8,7 +8,7 @@ import {
   markMintQuoteIssued,
   touchMintQuoteChecked,
 } from '../db/lightning'
-import { LightningConfigError, fetchMintQuoteState, parseAllowedMints } from './lightning'
+import { LightningConfigError, fetchMintQuoteState, parseAllowedMints, type MintQuoteState } from './lightning'
 
 /** How long after its invoice expired an unpaid quote is left alone before the mint is asked about it. */
 export const UNPAID_QUOTE_GRACE_SECONDS = 24 * 60 * 60
@@ -56,7 +56,14 @@ export async function pruneLightningQuotes(
   )
   for (const quote of candidates) {
     const ref = { mintUrl: quote.mint_url, quoteId: quote.quote_id }
-    const state = mints.includes(quote.mint_url) ? await fetchMintQuoteState(quote.mint_url, quote.quote_id) : null
+    let state: MintQuoteState | null = null
+    try {
+      state = mints.includes(quote.mint_url) ? await fetchMintQuoteState(quote.mint_url, quote.quote_id) : null
+    } catch (error) {
+      // One quote that cannot be checked must not stop the others, or keep its
+      // place at the front of the queue. It is kept and tried again later.
+      console.error('Lightning quote check failed:', error)
+    }
 
     if (state === 'UNPAID') {
       await deleteOpenMintQuote(env.DB, ref)

@@ -135,6 +135,33 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       expect((await get('https://divine.video/.well-known/lnurlp/bob')).status).toBe(200)
     })
 
+    it.each(['legacy_name', 'first.last'])(
+      'resolves %s, an older name today\'s claim rules would reject, at the address the wallet API reports',
+      async (name) => {
+        const owner = createTestSigner()
+        seedUsername(sqlite, { name, pubkey: owner.pubkey })
+
+        const put = await signed(owner, 'PUT', `${API}/wallet`, { mint_url: MINT, wallet_pubkey: WALLET_KEY })
+        const address = ((await put.json()) as any).lightning_address
+        expect(address).toBe(`${name}@divine.video`)
+
+        const lookup = await get(`https://divine.video/.well-known/lnurlp/${address.split('@')[0]}`)
+        expect(lookup.status).toBe(200)
+        const doc = await lookup.json() as any
+        expect(JSON.parse(doc.metadata)).toContainEqual(['text/identifier', address])
+
+        mintAnswers(goodQuote(`quote-${name}`))
+        const callback = await get(`${doc.callback}?amount=21000`)
+        expect(callback.status).toBe(200)
+        expect(quoteRows().map(row => row.pubkey)).toEqual([owner.pubkey])
+      }
+    )
+
+    it('does not query for an absurdly long name', async () => {
+      const res = await get(`https://divine.video/.well-known/lnurlp/${'a_'.repeat(200)}`)
+      expect(res.status).toBe(404)
+    })
+
     it('answers on the names host and for a mixed-case name', async () => {
       seedWallet(alice.pubkey)
       const res = await get('https://names.divine.video/.well-known/lnurlp/Alice')
@@ -264,6 +291,14 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
 
       expect(res.status).toBe(502)
       expect((await res.json() as any).pr).toBeUndefined()
+    })
+
+    it('returns an LNURL error, not a server error, when the mint answers with JSON null', async () => {
+      fetchMock.mockResolvedValue(new Response('null'))
+      const res = await get(`${API}/callback/alice?amount=21000`)
+      expect(res.status).toBe(502)
+      expect((await res.json() as any).status).toBe('ERROR')
+      expect(quoteRows()).toEqual([])
     })
 
     it('returns an LNURL error when the mint is unreachable', async () => {
@@ -495,8 +530,28 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       expect(((await second.json()) as any).quotes.map((quote: any) => quote.quote_id)).toEqual(['paid-after-the-boundary'])
     })
 
-    it('rejects a cursor it did not issue', async () => {
-      expect((await signed(alice, 'GET', `${API}/quotes?cursor=not-a-cursor`)).status).toBe(400)
+    const b64url = (text: string) => btoa(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+
+    it.each([
+      ['characters outside the cursor alphabet', 'not a cursor!'],
+      ['base64 of text that is not JSON', b64url('not json')],
+      ['a JSON object', b64url('{"created_at":1}')],
+      ['an array of the wrong length', b64url('[1,"q"]')],
+      ['a fractional timestamp', b64url('[1.5,"q","https://mint.example.com"]')],
+      ['a timestamp that is a string', b64url('["1","q","https://mint.example.com"]')],
+      ['a numeric quote id', b64url('[1,2,"https://mint.example.com"]')],
+      ['bytes that are not UTF-8', 'gICA'],
+      ['base64 of impossible length', 'A'],
+    ])('rejects a cursor with %s', async (_label, cursor) => {
+      const res = await signed(alice, 'GET', `${API}/quotes?cursor=${encodeURIComponent(cursor)}`)
+      expect(res.status).toBe(400)
+    })
+
+    it('accepts a well-formed cursor that points past every row', async () => {
+      const cursor = b64url('[9999999999,"zzz","https://mint.example.com"]')
+      const res = await signed(alice, 'GET', `${API}/quotes?cursor=${cursor}`)
+      expect(res.status).toBe(200)
+      expect(((await res.json()) as any).quotes).toEqual([])
     })
 
     it('marks the caller\'s quotes claimed and leaves everyone else\'s alone', async () => {
