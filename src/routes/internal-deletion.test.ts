@@ -10,6 +10,11 @@ const mocks = vi.hoisted(() => ({
   getReleaseAttemptById: vi.fn(),
   rollbackReleaseAttempt: vi.fn(),
   reconcileUsernameFastly: vi.fn(),
+  deleteLightningDataForPubkey: vi.fn(),
+}))
+vi.mock('../db/lightning', async () => ({
+  ...await vi.importActual<typeof import('../db/lightning')>('../db/lightning'),
+  deleteLightningDataForPubkey: mocks.deleteLightningDataForPubkey,
 }))
 vi.mock('../db/queries', async () => ({
   ...await vi.importActual<typeof import('../db/queries')>('../db/queries'),
@@ -70,6 +75,34 @@ describe('internal deletion finalization', () => {
     const response = await app.fetch(request(), { DB: {} as D1Database, DELETION_COORDINATOR_TOKEN: 'secret' }, createExecutionContext())
     expect(response.status).toBe(200)
     expect(await response.json()).toMatchObject({ state: 'finalized' })
+  })
+
+  it('removes the deleted account\'s Lightning address data, on first finalize and on replay', async () => {
+    const app = new Hono(); app.route('/api/internal', internalDeletion)
+    const db = {} as D1Database
+    for (const outcome of ['transitioned', 'replayed']) {
+      mocks.deleteLightningDataForPubkey.mockClear()
+      mocks.finalizeReleaseAttempt.mockResolvedValue({ outcome, attempt, username })
+      const response = await app.fetch(request(), { DB: db, DELETION_COORDINATOR_TOKEN: 'secret' }, createExecutionContext())
+      expect(response.status).toBe(200)
+      expect(mocks.deleteLightningDataForPubkey).toHaveBeenCalledExactlyOnceWith(db, attempt.pubkey)
+    }
+  })
+
+  it('reports failure, so the coordinator retries, when Lightning address data cannot be removed', async () => {
+    mocks.finalizeReleaseAttempt.mockResolvedValue({ outcome: 'transitioned', attempt, username })
+    mocks.deleteLightningDataForPubkey.mockRejectedValueOnce(new Error('database unavailable'))
+    const app = new Hono(); app.route('/api/internal', internalDeletion)
+    const response = await app.fetch(request(), { DB: {} as D1Database, DELETION_COORDINATOR_TOKEN: 'secret' }, createExecutionContext())
+    expect(response.status).toBe(500)
+  })
+
+  it('leaves Lightning address data alone when the attempt cannot be finalized', async () => {
+    mocks.finalizeReleaseAttempt.mockResolvedValue({ outcome: 'conflict', attempt: { ...attempt, state: 'cancelled' } })
+    const app = new Hono(); app.route('/api/internal', internalDeletion)
+    const response = await app.fetch(request(), { DB: {} as D1Database, DELETION_COORDINATOR_TOKEN: 'secret' }, createExecutionContext())
+    expect(response.status).toBe(409)
+    expect(mocks.deleteLightningDataForPubkey).not.toHaveBeenCalled()
   })
 
   it('does not require the unrelated ATProto credential when mounted in the worker', async () => {

@@ -1,0 +1,191 @@
+// ABOUTME: Queries for Lightning address registrations and the mint quotes issued for them.
+// ABOUTME: Quote rows are the only record of a payment until the recipient's wallet claims it.
+
+export interface LightningWallet {
+  pubkey: string
+  mint_url: string
+  wallet_pubkey: string
+  created_at: number
+  updated_at: number
+}
+
+export interface LightningMintQuote {
+  mint_url: string
+  quote_id: string
+  pubkey: string
+  wallet_pubkey: string
+  amount_sats: number
+  comment: string | null
+  created_at: number
+  expires_at: number | null
+  collected_at: number | null
+  checked_at: number | null
+}
+
+export interface MintQuoteRef {
+  mintUrl: string
+  quoteId: string
+}
+
+export async function getLightningWallet(db: D1Database, pubkey: string): Promise<LightningWallet | null> {
+  return db.prepare('SELECT * FROM lightning_wallets WHERE pubkey = ?').bind(pubkey).first<LightningWallet>()
+}
+
+/** Create or replace an account's registration, keeping its original `created_at`. */
+export async function upsertLightningWallet(
+  db: D1Database,
+  wallet: { pubkey: string; mintUrl: string; walletPubkey: string },
+  now: number
+): Promise<LightningWallet> {
+  const row = await db.prepare(
+    `INSERT INTO lightning_wallets (pubkey, mint_url, wallet_pubkey, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(pubkey) DO UPDATE SET
+       mint_url = excluded.mint_url,
+       wallet_pubkey = excluded.wallet_pubkey,
+       updated_at = excluded.updated_at
+     RETURNING *`
+  ).bind(wallet.pubkey, wallet.mintUrl, wallet.walletPubkey, now, now).first<LightningWallet>()
+  if (!row) throw new Error('Lightning wallet upsert returned no row')
+  return row
+}
+
+/** Remove the registration only. Quotes already issued stay, so paid ones can still be claimed. */
+export async function deleteLightningWallet(db: D1Database, pubkey: string): Promise<boolean> {
+  const result = await db.prepare('DELETE FROM lightning_wallets WHERE pubkey = ?').bind(pubkey).run()
+  return (result.meta.changes ?? 0) > 0
+}
+
+/** Quotes issued for a recipient since `since`, claimed or not: the rate-limit count. */
+export async function countMintQuotesSince(db: D1Database, pubkey: string, since: number): Promise<number> {
+  const row = await db.prepare(
+    'SELECT COUNT(*) AS count FROM lightning_mint_quotes WHERE pubkey = ? AND created_at > ?'
+  ).bind(pubkey, since).first<{ count: number }>()
+  return row?.count ?? 0
+}
+
+/** Quotes a recipient has not yet reported claimed. */
+export async function countOpenMintQuotes(db: D1Database, pubkey: string): Promise<number> {
+  const row = await db.prepare(
+    'SELECT COUNT(*) AS count FROM lightning_mint_quotes WHERE pubkey = ? AND collected_at IS NULL'
+  ).bind(pubkey).first<{ count: number }>()
+  return row?.count ?? 0
+}
+
+export async function insertMintQuote(
+  db: D1Database,
+  quote: {
+    mintUrl: string
+    quoteId: string
+    pubkey: string
+    walletPubkey: string
+    amountSats: number
+    comment: string | null
+    expiresAt: number | null
+  },
+  now: number
+): Promise<void> {
+  await db.prepare(
+    `INSERT INTO lightning_mint_quotes
+       (mint_url, quote_id, pubkey, wallet_pubkey, amount_sats, comment, created_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).bind(
+    quote.mintUrl, quote.quoteId, quote.pubkey, quote.walletPubkey,
+    quote.amountSats, quote.comment, now, quote.expiresAt
+  ).run()
+}
+
+/** A recipient's quotes, oldest first. Claimed ones are included only on request. */
+export async function listMintQuotes(
+  db: D1Database,
+  pubkey: string,
+  options: { includeCollected: boolean; limit: number }
+): Promise<LightningMintQuote[]> {
+  const filter = options.includeCollected ? '' : 'AND collected_at IS NULL'
+  const result = await db.prepare(
+    `SELECT * FROM lightning_mint_quotes
+     WHERE pubkey = ? ${filter}
+     ORDER BY created_at ASC, quote_id ASC
+     LIMIT ?`
+  ).bind(pubkey, options.limit).all<LightningMintQuote>()
+  return result.results ?? []
+}
+
+/**
+ * Record that the recipient's wallet has dealt with these quotes.
+ *
+ * Scoped to the caller's own rows, and a mark rather than a delete: if a client
+ * reports a quote claimed by mistake, the row is still there to recover from.
+ */
+export async function markMintQuotesCollected(
+  db: D1Database,
+  pubkey: string,
+  refs: MintQuoteRef[],
+  now: number
+): Promise<number> {
+  let updated = 0
+  for (const ref of refs) {
+    const result = await db.prepare(
+      `UPDATE lightning_mint_quotes SET collected_at = ?
+       WHERE pubkey = ? AND mint_url = ? AND quote_id = ? AND collected_at IS NULL`
+    ).bind(now, pubkey, ref.mintUrl, ref.quoteId).run()
+    updated += result.meta.changes ?? 0
+  }
+  return updated
+}
+
+/**
+ * Open quotes whose invoice stopped being payable before `expiredBefore`,
+ * least recently checked first so one stuck row cannot starve the rest.
+ * A quote with no recorded expiry is aged from its creation time.
+ */
+export async function listExpiredOpenMintQuotes(
+  db: D1Database,
+  expiredBefore: number,
+  limit: number
+): Promise<LightningMintQuote[]> {
+  const result = await db.prepare(
+    `SELECT * FROM lightning_mint_quotes
+     WHERE collected_at IS NULL AND COALESCE(expires_at, created_at) < ?
+     ORDER BY COALESCE(checked_at, 0) ASC, created_at ASC
+     LIMIT ?`
+  ).bind(expiredBefore, limit).all<LightningMintQuote>()
+  return result.results ?? []
+}
+
+export async function touchMintQuoteChecked(db: D1Database, ref: MintQuoteRef, now: number): Promise<void> {
+  await db.prepare(
+    'UPDATE lightning_mint_quotes SET checked_at = ? WHERE mint_url = ? AND quote_id = ?'
+  ).bind(now, ref.mintUrl, ref.quoteId).run()
+}
+
+/** Mark one quote claimed without knowing its owner: the mint reported it already issued. */
+export async function markMintQuoteIssued(db: D1Database, ref: MintQuoteRef, now: number): Promise<void> {
+  await db.prepare(
+    `UPDATE lightning_mint_quotes SET collected_at = ?, checked_at = ?
+     WHERE mint_url = ? AND quote_id = ? AND collected_at IS NULL`
+  ).bind(now, now, ref.mintUrl, ref.quoteId).run()
+}
+
+/** Delete one open quote. Callers must have confirmed with the mint that it was never paid. */
+export async function deleteOpenMintQuote(db: D1Database, ref: MintQuoteRef): Promise<void> {
+  await db.prepare(
+    'DELETE FROM lightning_mint_quotes WHERE mint_url = ? AND quote_id = ? AND collected_at IS NULL'
+  ).bind(ref.mintUrl, ref.quoteId).run()
+}
+
+/** Drop claimed quotes once the window for recovering from a mistaken claim has passed. */
+export async function deleteCollectedMintQuotesBefore(db: D1Database, collectedBefore: number): Promise<number> {
+  const result = await db.prepare(
+    'DELETE FROM lightning_mint_quotes WHERE collected_at IS NOT NULL AND collected_at < ?'
+  ).bind(collectedBefore).run()
+  return result.meta.changes ?? 0
+}
+
+/** Remove everything held for an account that has been deleted. */
+export async function deleteLightningDataForPubkey(db: D1Database, pubkey: string): Promise<void> {
+  await db.batch([
+    db.prepare('DELETE FROM lightning_wallets WHERE pubkey = ?').bind(pubkey),
+    db.prepare('DELETE FROM lightning_mint_quotes WHERE pubkey = ?').bind(pubkey),
+  ])
+}

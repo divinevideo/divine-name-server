@@ -1,0 +1,482 @@
+// ABOUTME: Tests for Lightning address lookup, invoice callback, wallet registration and quote collection.
+// ABOUTME: Drives the real worker against a real migrated SQLite database with signed NIP-98 requests.
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import worker from '../index'
+import { createExecutionContext } from '../db/test-helpers'
+import { createSqliteD1, seedUsername, sqliteAvailable, type SqliteDb } from '../db/sqlite-test-helpers'
+import { createTestSigner, nip98Header, type TestSigner } from '../middleware/nip98-test-helpers'
+
+// Importing the worker pulls in the cron path; keep its network code out of these tests.
+vi.mock('../utils/fastly-sync', () => ({
+  syncUsernameToFastly: vi.fn().mockResolvedValue({ success: true }),
+  syncAndVerifyUsername: vi.fn().mockResolvedValue({ success: true, verified: true }),
+  deleteUsernameFromFastly: vi.fn().mockResolvedValue({ success: true }),
+  syncBatch: vi.fn().mockResolvedValue({ synced: 0, deleted: 0, failed: 0, errors: [], successes: [], failures: [] }),
+  parseRelayHints: vi.fn().mockReturnValue([]),
+}))
+
+const MINT = 'https://mint.example.com'
+// x coordinates of the generator point and of 2G: two distinct valid x-only keys.
+const WALLET_KEY = '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798'
+const OTHER_WALLET_KEY = 'c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5'
+const API = 'https://names.divine.video/api/lightning'
+const ctx = createExecutionContext()
+
+type Env = Record<string, unknown>
+
+describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
+  let db: D1Database
+  let sqlite: SqliteDb
+  let alice: TestSigner
+  let fetchMock: ReturnType<typeof vi.fn>
+
+  function env(overrides: Env = {}): any {
+    return {
+      DB: db,
+      ASSETS: { fetch: async () => new Response('not found', { status: 404 }) },
+      LIGHTNING_ALLOWED_MINTS: MINT,
+      LIGHTNING_CALLBACK_BASE_URL: 'https://names.divine.video',
+      ...overrides,
+    }
+  }
+
+  function seedWallet(pubkey: string, walletKey = WALLET_KEY, mint = MINT) {
+    sqlite.prepare(
+      'INSERT INTO lightning_wallets (pubkey, mint_url, wallet_pubkey, created_at, updated_at) VALUES (?, ?, ?, 100, 100)'
+    ).run(pubkey, mint, walletKey)
+  }
+
+  function seedQuote(row: {
+    quoteId: string; pubkey: string; createdAt?: number; collectedAt?: number | null; amount?: number
+  }) {
+    sqlite.prepare(
+      `INSERT INTO lightning_mint_quotes
+         (mint_url, quote_id, pubkey, wallet_pubkey, amount_sats, comment, created_at, expires_at, collected_at)
+       VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)`
+    ).run(
+      MINT, row.quoteId, row.pubkey, WALLET_KEY, row.amount ?? 21,
+      row.createdAt ?? 1000, (row.createdAt ?? 1000) + 600, row.collectedAt ?? null
+    )
+  }
+
+  function quoteRows(): Array<Record<string, unknown>> {
+    return sqlite.prepare('SELECT * FROM lightning_mint_quotes ORDER BY created_at, quote_id').all() as Array<Record<string, unknown>>
+  }
+
+  function mintAnswers(quote: Record<string, unknown>, status = 200) {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify(quote), { status }))
+  }
+
+  const goodQuote = (id = 'quote-1') => ({
+    quote: id, request: 'lnbc210n1pexample', state: 'UNPAID', expiry: 1_800_000_000, pubkey: '02' + WALLET_KEY,
+  })
+
+  async function get(url: string, e: Env = {}) {
+    return worker.fetch(new Request(url), env(e), ctx)
+  }
+
+  async function signed(
+    signer: TestSigner,
+    method: string,
+    url: string,
+    body?: unknown,
+    options: { omitPayloadTag?: boolean; e?: Env } = {}
+  ) {
+    const text = body === undefined ? undefined : JSON.stringify(body)
+    const headers: Record<string, string> = {
+      Authorization: await nip98Header(signer, method, url, { body: text, omitPayloadTag: options.omitPayloadTag }),
+    }
+    if (text !== undefined) headers['Content-Type'] = 'application/json'
+    return worker.fetch(new Request(url, { method, headers, body: text }), env(options.e), ctx)
+  }
+
+  beforeEach(() => {
+    ;({ db, sqlite } = createSqliteD1())
+    alice = createTestSigner()
+    seedUsername(sqlite, { name: 'alice', pubkey: alice.pubkey })
+    fetchMock = vi.fn().mockRejectedValue(new Error('unexpected network call'))
+    vi.stubGlobal('fetch', fetchMock)
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    sqlite.close()
+  })
+
+  describe('GET /.well-known/lnurlp/:name', () => {
+    it('describes how to pay a registered, active username', async () => {
+      seedWallet(alice.pubkey)
+
+      const res = await get('https://divine.video/.well-known/lnurlp/alice')
+
+      expect(res.status).toBe(200)
+      expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*')
+      const doc = await res.json() as any
+      expect(doc.tag).toBe('payRequest')
+      expect(doc.callback).toBe('https://names.divine.video/api/lightning/callback/alice')
+      expect(doc.minSendable).toBe(1000)
+      expect(doc.maxSendable).toBe(100_000_000)
+      expect(doc.commentAllowed).toBe(140)
+      const metadata = JSON.parse(doc.metadata)
+      expect(metadata).toContainEqual(['text/identifier', 'alice@divine.video'])
+      expect(metadata.find((entry: unknown[]) => entry[0] === 'text/plain')?.[1]).toEqual(expect.any(String))
+      // No zap-receipt support: the document must not claim it.
+      expect(doc.allowsNostr).toBeUndefined()
+    })
+
+    it('answers on the names host and for a mixed-case name', async () => {
+      seedWallet(alice.pubkey)
+      const res = await get('https://names.divine.video/.well-known/lnurlp/Alice')
+      expect(res.status).toBe(200)
+      expect((await res.json() as any).callback).toBe('https://names.divine.video/api/lightning/callback/alice')
+    })
+
+    it('falls back to the request origin for the callback and honors a configured maximum', async () => {
+      seedWallet(alice.pubkey)
+      const res = await get('https://names.divine.video/.well-known/lnurlp/alice', {
+        LIGHTNING_CALLBACK_BASE_URL: undefined,
+        LIGHTNING_MAX_SENDABLE_SATS: '5000',
+      })
+      const doc = await res.json() as any
+      expect(doc.callback).toBe('https://names.divine.video/api/lightning/callback/alice')
+      expect(doc.maxSendable).toBe(5_000_000)
+    })
+
+    it.each([
+      ['the feature is off', { LIGHTNING_ALLOWED_MINTS: '' }, true],
+      ['the mint allowlist is malformed', { LIGHTNING_ALLOWED_MINTS: 'http://insecure.example.com' }, true],
+      ['the wallet is on a mint that is no longer allowed', { LIGHTNING_ALLOWED_MINTS: 'https://other.example.com' }, true],
+      ['the account has no wallet registered', {}, false],
+    ])('returns an LNURL error when %s', async (_label, overrides, withWallet) => {
+      if (withWallet) seedWallet(alice.pubkey)
+      const res = await get('https://divine.video/.well-known/lnurlp/alice', overrides as Env)
+      expect(res.status).toBe(404)
+      expect(await res.json()).toEqual({ status: 'ERROR', reason: expect.any(String) })
+    })
+
+    it('returns an LNURL error for an unknown name and for a name that is not active', async () => {
+      seedUsername(sqlite, { name: 'heldname', pubkey: createTestSigner().pubkey, status: 'held' })
+      for (const name of ['nobody', 'heldname']) {
+        const res = await get(`https://divine.video/.well-known/lnurlp/${name}`)
+        expect(res.status).toBe(404)
+        expect((await res.json() as any).status).toBe('ERROR')
+      }
+    })
+  })
+
+  describe('GET /api/lightning/callback/:name', () => {
+    beforeEach(() => seedWallet(alice.pubkey))
+
+    it('returns an invoice locked to the wallet key and records the quote', async () => {
+      mintAnswers(goodQuote())
+
+      const res = await get(`${API}/callback/alice?amount=21000&comment=nice%20loop`)
+
+      expect(res.status).toBe(200)
+      expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*')
+      expect(res.headers.get('Cache-Control')).toBe('no-store')
+      expect(await res.json()).toEqual({ pr: 'lnbc210n1pexample', routes: [] })
+
+      const [url, init] = fetchMock.mock.calls[0]
+      expect(url).toBe(`${MINT}/v1/mint/quote/bolt11`)
+      expect(JSON.parse(init.body)).toEqual({ amount: 21, unit: 'sat', pubkey: '02' + WALLET_KEY })
+
+      expect(quoteRows()).toEqual([expect.objectContaining({
+        mint_url: MINT, quote_id: 'quote-1', pubkey: alice.pubkey, wallet_pubkey: WALLET_KEY,
+        amount_sats: 21, comment: 'nice loop', expires_at: 1_800_000_000, collected_at: null,
+      })])
+    })
+
+    it('does not send the payer comment to the mint', async () => {
+      mintAnswers(goodQuote())
+      await get(`${API}/callback/alice?amount=21000&comment=private%20note`)
+      expect(fetchMock.mock.calls[0][1].body).not.toContain('private note')
+    })
+
+    it.each([
+      ['is missing', ''],
+      ['is not a number', '?amount=abc'],
+      ['is not a whole number of sats', '?amount=21500'],
+      ['is below the minimum', '?amount=0'],
+      ['is above the maximum', '?amount=100001000'],
+      ['is negative', '?amount=-21000'],
+    ])('refuses an amount that %s without calling the mint', async (_label, query) => {
+      const res = await get(`${API}/callback/alice${query}`)
+      expect(res.status).toBe(400)
+      expect((await res.json() as any).status).toBe('ERROR')
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(quoteRows()).toEqual([])
+    })
+
+    it('refuses a comment longer than the advertised limit', async () => {
+      const res = await get(`${API}/callback/alice?amount=21000&comment=${'x'.repeat(141)}`)
+      expect(res.status).toBe(400)
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it('returns no invoice and records nothing when the mint does not lock the quote', async () => {
+      mintAnswers({ ...goodQuote(), pubkey: null })
+
+      const res = await get(`${API}/callback/alice?amount=21000`)
+
+      expect(res.status).toBe(502)
+      const body = await res.json() as any
+      expect(body.status).toBe('ERROR')
+      expect(body.pr).toBeUndefined()
+      expect(quoteRows()).toEqual([])
+    })
+
+    it('returns no invoice when the quote cannot be recorded', async () => {
+      seedQuote({ quoteId: 'quote-1', pubkey: alice.pubkey })
+      mintAnswers(goodQuote('quote-1'))
+
+      const res = await get(`${API}/callback/alice?amount=21000`)
+
+      expect(res.status).toBe(502)
+      expect((await res.json() as any).pr).toBeUndefined()
+    })
+
+    it('returns an LNURL error when the mint is unreachable', async () => {
+      const res = await get(`${API}/callback/alice?amount=21000`)
+      expect(res.status).toBe(502)
+      expect((await res.json() as any).status).toBe('ERROR')
+    })
+
+    it('stops issuing invoices for a recipient after 100 in an hour', async () => {
+      const now = Math.floor(Date.now() / 1000)
+      for (let i = 0; i < 100; i++) {
+        seedQuote({ quoteId: `recent-${i}`, pubkey: alice.pubkey, createdAt: now - 60, collectedAt: now - 30 })
+      }
+
+      const res = await get(`${API}/callback/alice?amount=21000`)
+
+      expect(res.status).toBe(429)
+      expect((await res.json() as any).status).toBe('ERROR')
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it('does not count invoices older than an hour toward the limit', async () => {
+      const now = Math.floor(Date.now() / 1000)
+      for (let i = 0; i < 100; i++) {
+        seedQuote({ quoteId: `old-${i}`, pubkey: alice.pubkey, createdAt: now - 7200, collectedAt: now - 7000 })
+      }
+      mintAnswers(goodQuote())
+      expect((await get(`${API}/callback/alice?amount=21000`)).status).toBe(200)
+    })
+
+    it('stops issuing invoices while a recipient has 1000 unclaimed ones', async () => {
+      for (let i = 0; i < 1000; i++) seedQuote({ quoteId: `open-${i}`, pubkey: alice.pubkey, createdAt: 1000 + i })
+      const res = await get(`${API}/callback/alice?amount=21000`)
+      expect(res.status).toBe(429)
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it('returns an LNURL error for a name with no wallet, and when the feature is off', async () => {
+      seedUsername(sqlite, { name: 'bob', pubkey: createTestSigner().pubkey })
+      expect((await get(`${API}/callback/bob?amount=21000`)).status).toBe(404)
+      expect((await get(`${API}/callback/alice?amount=21000`, { LIGHTNING_ALLOWED_MINTS: '' })).status).toBe(404)
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('PUT /api/lightning/wallet', () => {
+    const url = `${API}/wallet`
+
+    it('registers a wallet and reports the resulting address', async () => {
+      const res = await signed(alice, 'PUT', url, { mint_url: 'https://Mint.Example.com/', wallet_pubkey: '03' + WALLET_KEY })
+
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({
+        ok: true,
+        wallet: { mint_url: MINT, wallet_pubkey: WALLET_KEY, updated_at: expect.any(Number) },
+        lightning_address: 'alice@divine.video',
+      })
+      expect(sqlite.prepare('SELECT mint_url, wallet_pubkey FROM lightning_wallets WHERE pubkey = ?').get(alice.pubkey))
+        .toEqual({ mint_url: MINT, wallet_pubkey: WALLET_KEY })
+    })
+
+    it('reports no address for an account without an active username', async () => {
+      const stranger = createTestSigner()
+      const res = await signed(stranger, 'PUT', url, { mint_url: MINT, wallet_pubkey: WALLET_KEY })
+      expect(res.status).toBe(200)
+      expect((await res.json() as any).lightning_address).toBeNull()
+    })
+
+    it('replaces an earlier registration', async () => {
+      seedWallet(alice.pubkey)
+      const res = await signed(alice, 'PUT', url, { mint_url: MINT, wallet_pubkey: OTHER_WALLET_KEY })
+      expect(res.status).toBe(200)
+      expect((sqlite.prepare('SELECT wallet_pubkey FROM lightning_wallets WHERE pubkey = ?').get(alice.pubkey) as any).wallet_pubkey)
+        .toBe(OTHER_WALLET_KEY)
+    })
+
+    it('rejects a request with no signature', async () => {
+      const res = await worker.fetch(new Request(url, {
+        method: 'PUT', body: JSON.stringify({ mint_url: MINT, wallet_pubkey: WALLET_KEY }),
+      }), env(), ctx)
+      expect(res.status).toBe(401)
+    })
+
+    it('rejects a signature that does not commit to the body', async () => {
+      const res = await signed(alice, 'PUT', url, { mint_url: MINT, wallet_pubkey: WALLET_KEY }, { omitPayloadTag: true })
+      expect(res.status).toBe(401)
+      expect(sqlite.prepare('SELECT COUNT(*) AS n FROM lightning_wallets').get()).toEqual({ n: 0 })
+    })
+
+    it.each([
+      ['a key that is not a point on the curve', { mint_url: MINT, wallet_pubkey: 'c'.repeat(64) }],
+      ['a mint that is not allowed', { mint_url: 'https://elsewhere.example.com', wallet_pubkey: WALLET_KEY }],
+      ['a mint URL with a query string', { mint_url: `${MINT}/?x=1`, wallet_pubkey: WALLET_KEY }],
+      ['a missing key', { mint_url: MINT }],
+    ])('rejects %s', async (_label, body) => {
+      const res = await signed(alice, 'PUT', url, body)
+      expect(res.status).toBe(400)
+      expect(sqlite.prepare('SELECT COUNT(*) AS n FROM lightning_wallets').get()).toEqual({ n: 0 })
+    })
+
+    it('rejects the account identity key as a wallet key', async () => {
+      const res = await signed(alice, 'PUT', url, { mint_url: MINT, wallet_pubkey: alice.pubkey })
+      expect(res.status).toBe(400)
+    })
+
+    it('refuses registration while the feature is off', async () => {
+      const res = await signed(alice, 'PUT', url, { mint_url: MINT, wallet_pubkey: WALLET_KEY }, {
+        e: { LIGHTNING_ALLOWED_MINTS: '' },
+      })
+      expect(res.status).toBe(503)
+    })
+  })
+
+  describe('GET and DELETE /api/lightning/wallet', () => {
+    const url = `${API}/wallet`
+
+    it('reads back the registered mint and key', async () => {
+      seedWallet(alice.pubkey)
+      const res = await signed(alice, 'GET', url)
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({
+        ok: true,
+        wallet: { mint_url: MINT, wallet_pubkey: WALLET_KEY, updated_at: 100 },
+        lightning_address: 'alice@divine.video',
+      })
+    })
+
+    it('returns 404 when nothing is registered', async () => {
+      expect((await signed(alice, 'GET', url)).status).toBe(404)
+    })
+
+    it('removes the registration but keeps issued quotes claimable', async () => {
+      seedWallet(alice.pubkey)
+      seedQuote({ quoteId: 'paid-earlier', pubkey: alice.pubkey })
+
+      const res = await signed(alice, 'DELETE', url)
+
+      expect(res.status).toBe(200)
+      expect(sqlite.prepare('SELECT COUNT(*) AS n FROM lightning_wallets').get()).toEqual({ n: 0 })
+      expect(quoteRows()).toHaveLength(1)
+      expect((await get('https://divine.video/.well-known/lnurlp/alice')).status).toBe(404)
+    })
+
+    it('requires a signature', async () => {
+      expect((await worker.fetch(new Request(url), env(), ctx)).status).toBe(401)
+      expect((await worker.fetch(new Request(url, { method: 'DELETE' }), env(), ctx)).status).toBe(401)
+    })
+  })
+
+  describe('quote collection', () => {
+    let bob: TestSigner
+
+    beforeEach(() => {
+      bob = createTestSigner()
+      seedQuote({ quoteId: 'a-open-1', pubkey: alice.pubkey, createdAt: 1000 })
+      seedQuote({ quoteId: 'a-open-2', pubkey: alice.pubkey, createdAt: 2000, amount: 100 })
+      seedQuote({ quoteId: 'a-done', pubkey: alice.pubkey, createdAt: 1500, collectedAt: 1600 })
+      seedQuote({ quoteId: 'b-open', pubkey: bob.pubkey, createdAt: 1200 })
+    })
+
+    it('lists only the caller\'s unclaimed quotes, oldest first', async () => {
+      const res = await signed(alice, 'GET', `${API}/quotes`)
+
+      expect(res.status).toBe(200)
+      const body = await res.json() as any
+      expect(body.ok).toBe(true)
+      expect(body.quotes).toEqual([
+        {
+          mint_url: MINT, quote_id: 'a-open-1', wallet_pubkey: WALLET_KEY, amount_sats: 21,
+          comment: null, created_at: 1000, expires_at: 1600, collected_at: null,
+        },
+        {
+          mint_url: MINT, quote_id: 'a-open-2', wallet_pubkey: WALLET_KEY, amount_sats: 100,
+          comment: null, created_at: 2000, expires_at: 2600, collected_at: null,
+        },
+      ])
+    })
+
+    it('includes claimed quotes when asked for all of them', async () => {
+      const res = await signed(alice, 'GET', `${API}/quotes?state=all`)
+      const ids = ((await res.json()) as any).quotes.map((quote: any) => quote.quote_id)
+      expect(ids).toEqual(['a-open-1', 'a-done', 'a-open-2'])
+    })
+
+    it('marks the caller\'s quotes claimed and leaves everyone else\'s alone', async () => {
+      const res = await signed(alice, 'POST', `${API}/quotes/collected`, {
+        quotes: [
+          { mint_url: MINT, quote_id: 'a-open-1' },
+          { mint_url: MINT, quote_id: 'b-open' },
+          { mint_url: MINT, quote_id: 'no-such-quote' },
+        ],
+      })
+
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({ ok: true, updated: 1 })
+      const rows = Object.fromEntries(quoteRows().map(row => [row.quote_id, row.collected_at]))
+      expect(rows['a-open-1']).toEqual(expect.any(Number))
+      expect(rows['a-open-2']).toBeNull()
+      expect(rows['b-open']).toBeNull()
+      // A claimed quote is kept, not deleted, so a mistaken report can be recovered from.
+      expect(quoteRows()).toHaveLength(4)
+    })
+
+    it('is safe to repeat', async () => {
+      const body = { quotes: [{ mint_url: MINT, quote_id: 'a-open-1' }] }
+      await signed(alice, 'POST', `${API}/quotes/collected`, body)
+      const again = await signed(alice, 'POST', `${API}/quotes/collected`, body)
+      expect(await again.json()).toEqual({ ok: true, updated: 0 })
+    })
+
+    it('requires a signature that commits to the body', async () => {
+      const body = { quotes: [{ mint_url: MINT, quote_id: 'a-open-1' }] }
+      const res = await signed(alice, 'POST', `${API}/quotes/collected`, body, { omitPayloadTag: true })
+      expect(res.status).toBe(401)
+      expect(quoteRows().find(row => row.quote_id === 'a-open-1')?.collected_at).toBeNull()
+    })
+
+    it.each([
+      ['no list', {}],
+      ['an empty list', { quotes: [] }],
+      ['an entry without a quote id', { quotes: [{ mint_url: MINT }] }],
+      ['more than 200 entries', { quotes: Array.from({ length: 201 }, (_, i) => ({ mint_url: MINT, quote_id: `q${i}` })) }],
+    ])('rejects %s', async (_label, body) => {
+      expect((await signed(alice, 'POST', `${API}/quotes/collected`, body)).status).toBe(400)
+    })
+
+    it('requires a signature to list quotes', async () => {
+      expect((await worker.fetch(new Request(`${API}/quotes`), env(), ctx)).status).toBe(401)
+    })
+  })
+
+  it('answers a browser preflight for the signed endpoints', async () => {
+    const res = await worker.fetch(new Request(`${API}/wallet`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://divine.video',
+        'Access-Control-Request-Method': 'PUT',
+        'Access-Control-Request-Headers': 'authorization,content-type',
+      },
+    }), env(), ctx)
+    expect(res.status).toBe(204)
+    expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*')
+    expect(res.headers.get('Access-Control-Allow-Methods')).toContain('PUT')
+  })
+})
