@@ -6,12 +6,14 @@ import {
   LightningConfigError,
   MintRequestError,
   bolt11AmountMsat,
+  bolt11ExpiresAt,
   fetchMintQuoteState,
   normalizeMintUrl,
   parseAllowedMints,
   parseWalletPubkey,
   requestLockedMintQuote,
 } from './lightning'
+import { buildInvoice } from './lightning-test-helpers'
 
 // x coordinate of the secp256k1 generator point: a valid x-only key.
 const VALID_X = '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798'
@@ -125,6 +127,35 @@ describe('bolt11AmountMsat', () => {
   })
 })
 
+describe('bolt11ExpiresAt', () => {
+  it('adds the invoice expiry field to its timestamp', () => {
+    expect(bolt11ExpiresAt(buildInvoice({ amount: '210n', timestamp: 1_700_000_000, expirySeconds: 600 })))
+      .toBe(1_700_000_600)
+    expect(bolt11ExpiresAt(buildInvoice({ amount: '210n', timestamp: 1_700_000_000, expirySeconds: 172_800 })))
+      .toBe(1_700_172_800)
+  })
+
+  it('uses one hour when the invoice has no expiry field', () => {
+    expect(bolt11ExpiresAt(buildInvoice({ amount: '210n', timestamp: 1_700_000_000 }))).toBe(1_700_003_600)
+  })
+
+  it('reads the worked example from the BOLT11 specification', () => {
+    // "Please send $3 for a cup of coffee to the same peer, within one minute".
+    const invoice = 'lnbc2500u1pvjluezsp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygspp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdq5xysxxatsyp3k7enxv4jsxqzpu9qrsgquk0rl77nj30yxdy8j9vdx85fkpmdla2087ne0xh8nhedh8w27kyke0lp53ut353s06fv3qfegext0eh0ymjpf39tuven09sam30g4vgpfna3rh'
+    expect(bolt11ExpiresAt(invoice)).toBe(1496314658 + 60)
+    expect(bolt11AmountMsat(invoice)).toBe(250_000_000)
+  })
+
+  it.each([
+    ['text that is not an invoice', 'not-an-invoice'],
+    ['an invoice too short to hold a timestamp and signature', 'lnbc210n1pexample'],
+    ['a character outside the bech32 alphabet', buildInvoice({ amount: '210n', timestamp: 1_700_000_000 }).replace(/q/, 'b')],
+    ['an empty string', ''],
+  ])('returns null for %s', (_label, invoice) => {
+    expect(bolt11ExpiresAt(invoice)).toBeNull()
+  })
+})
+
 describe('requestLockedMintQuote', () => {
   function stubMint(response: unknown, init: { status?: number } = {}) {
     const fetchMock = vi.fn().mockResolvedValue(
@@ -134,11 +165,12 @@ describe('requestLockedMintQuote', () => {
     return fetchMock
   }
 
+  const INVOICE = buildInvoice({ amount: '210n', timestamp: 1_800_000_000, expirySeconds: 600 })
   const goodQuote = {
     quote: 'quote-id-1',
-    request: 'lnbc210n1pexample',
+    request: INVOICE,
     state: 'UNPAID',
-    expiry: 1_800_000_000,
+    expiry: 1_800_000_600,
     pubkey: '02' + VALID_X,
   }
 
@@ -147,11 +179,12 @@ describe('requestLockedMintQuote', () => {
 
     const quote = await requestLockedMintQuote(MINT, VALID_X, 21)
 
-    expect(quote).toEqual({ quoteId: 'quote-id-1', invoice: 'lnbc210n1pexample', expiresAt: 1_800_000_000 })
+    expect(quote).toEqual({ quoteId: 'quote-id-1', invoice: INVOICE, expiresAt: 1_800_000_600 })
     const [url, init] = fetchMock.mock.calls[0]
     expect(url).toBe('https://mint.example.com/v1/mint/quote/bolt11')
     expect(init.method).toBe('POST')
-    expect(init.redirect).toBe('error')
+    // 'manual', not 'error': Cloudflare's runtime throws on 'error'.
+    expect(init.redirect).toBe('manual')
     expect(JSON.parse(init.body)).toEqual({ amount: 21, unit: 'sat', pubkey: '02' + VALID_X })
   })
 
@@ -166,7 +199,7 @@ describe('requestLockedMintQuote', () => {
   })
 
   it('refuses an invoice whose amount differs from the amount requested', async () => {
-    stubMint({ ...goodQuote, request: 'lnbc220n1pexample' })
+    stubMint({ ...goodQuote, request: buildInvoice({ amount: '220n', timestamp: 1_800_000_000, expirySeconds: 600 }) })
     await expect(requestLockedMintQuote(MINT, VALID_X, 21)).rejects.toThrow(MintRequestError)
   })
 
@@ -185,10 +218,31 @@ describe('requestLockedMintQuote', () => {
     await expect(requestLockedMintQuote(MINT, VALID_X, 21)).rejects.toThrow(MintRequestError)
   })
 
-  it('treats a missing expiry as unknown rather than failing', async () => {
+  it('refuses a redirect instead of following it', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
+      new Response(null, { status: 302, headers: { Location: 'https://elsewhere.example.com/v1/mint/quote/bolt11' } })
+    ))
+    await expect(requestLockedMintQuote(MINT, VALID_X, 21)).rejects.toThrow(MintRequestError)
+  })
+
+  it('takes the expiry from the invoice when the mint reports none', async () => {
     stubMint({ ...goodQuote, expiry: null })
-    const quote = await requestLockedMintQuote(MINT, VALID_X, 21)
-    expect(quote.expiresAt).toBeNull()
+    expect((await requestLockedMintQuote(MINT, VALID_X, 21)).expiresAt).toBe(1_800_000_600)
+  })
+
+  it('keeps the later time when the mint reports an earlier expiry than the invoice carries', async () => {
+    stubMint({ ...goodQuote, expiry: 1_800_000_060 })
+    expect((await requestLockedMintQuote(MINT, VALID_X, 21)).expiresAt).toBe(1_800_000_600)
+  })
+
+  it('keeps the later time when the mint reports a later expiry than the invoice carries', async () => {
+    stubMint({ ...goodQuote, expiry: 1_800_009_999 })
+    expect((await requestLockedMintQuote(MINT, VALID_X, 21)).expiresAt).toBe(1_800_009_999)
+  })
+
+  it('refuses an invoice whose expiry cannot be read', async () => {
+    stubMint({ ...goodQuote, request: 'lnbc210n1pexample' })
+    await expect(requestLockedMintQuote(MINT, VALID_X, 21)).rejects.toThrow(MintRequestError)
   })
 })
 
@@ -199,7 +253,7 @@ describe('fetchMintQuoteState', () => {
 
     expect(await fetchMintQuoteState(MINT, 'q 1/x')).toBe('UNPAID')
     expect(fetchMock.mock.calls[0][0]).toBe('https://mint.example.com/v1/mint/quote/bolt11/q%201%2Fx')
-    expect(fetchMock.mock.calls[0][1].redirect).toBe('error')
+    expect(fetchMock.mock.calls[0][1].redirect).toBe('manual')
   })
 
   it.each(['PAID', 'ISSUED'])('passes through %s', async (state) => {
@@ -219,6 +273,11 @@ describe('fetchMintQuoteState', () => {
     expect(await fetchMintQuoteState(MINT, 'q1')).toBeNull()
 
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('network down')))
+    expect(await fetchMintQuoteState(MINT, 'q1')).toBeNull()
+
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
+      new Response(null, { status: 307, headers: { Location: 'https://elsewhere.example.com/' } })
+    ))
     expect(await fetchMintQuoteState(MINT, 'q1')).toBeNull()
 
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ state: 'WEIRD' }))))

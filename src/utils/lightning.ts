@@ -126,11 +126,64 @@ export function bolt11AmountMsat(invoice: string): number | null {
   return scaled / denominator
 }
 
+const BECH32_CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'
+/** BOLT11: an invoice with no expiry field expires after one hour. */
+const BOLT11_DEFAULT_EXPIRY_SECONDS = 3600
+const BOLT11_TIMESTAMP_GROUPS = 7
+const BOLT11_SIGNATURE_GROUPS = 104
+const BECH32_CHECKSUM_LENGTH = 6
+
+function groupsToNumber(groups: number[]): number {
+  return groups.reduce((value, group) => value * 32 + group, 0)
+}
+
+/**
+ * Unix time after which a BOLT11 invoice can no longer be paid, read from the
+ * invoice itself. Null when it cannot be read.
+ *
+ * The cleanup decides when an unpaid quote is safe to forget from this time, so
+ * it comes from the invoice the payer actually holds, not only from what the
+ * mint reports about it.
+ */
+export function bolt11ExpiresAt(invoice: string): number | null {
+  const lower = invoice.toLowerCase()
+  const separator = lower.lastIndexOf('1')
+  if (separator <= 0) return null
+
+  const data: number[] = []
+  for (const char of lower.slice(separator + 1, lower.length - BECH32_CHECKSUM_LENGTH)) {
+    const value = BECH32_CHARSET.indexOf(char)
+    if (value === -1) return null
+    data.push(value)
+  }
+  const fieldsEnd = data.length - BOLT11_SIGNATURE_GROUPS
+  if (fieldsEnd < BOLT11_TIMESTAMP_GROUPS) return null
+
+  const timestamp = groupsToNumber(data.slice(0, BOLT11_TIMESTAMP_GROUPS))
+  let expiry = BOLT11_DEFAULT_EXPIRY_SECONDS
+  let position = BOLT11_TIMESTAMP_GROUPS
+  while (position + 3 <= fieldsEnd) {
+    const length = data[position + 1] * 32 + data[position + 2]
+    const end = position + 3 + length
+    if (end > fieldsEnd) return null
+    if (BECH32_CHARSET[data[position]] === 'x') {
+      expiry = groupsToNumber(data.slice(position + 3, end))
+    }
+    position = end
+  }
+  if (position !== fieldsEnd) return null
+
+  const expiresAt = timestamp + expiry
+  return Number.isSafeInteger(expiresAt) ? expiresAt : null
+}
+
 async function mintFetch(url: string, init: RequestInit = {}): Promise<Response> {
   return fetch(url, {
     ...init,
-    // A mint that redirects could point this Worker at a host outside the allowlist.
-    redirect: 'error',
+    // Never follow a redirect: it could point this Worker at a host outside the
+    // allowlist. Cloudflare's runtime rejects `redirect: 'error'`, so the 3xx is
+    // returned as-is and callers treat any non-2xx answer as a failure.
+    redirect: 'manual',
     signal: AbortSignal.timeout(MINT_REQUEST_TIMEOUT_MS),
   })
 }
@@ -138,8 +191,8 @@ async function mintFetch(url: string, init: RequestInit = {}): Promise<Response>
 export interface LockedMintQuote {
   quoteId: string
   invoice: string
-  /** Unix time the invoice stops being payable, when the mint says. */
-  expiresAt: number | null
+  /** Unix time after which the invoice can no longer be paid. */
+  expiresAt: number
 }
 
 /**
@@ -148,7 +201,8 @@ export interface LockedMintQuote {
  * The lock is the point of the whole design: this Worker hands out the invoice
  * but must not be able to redeem it. A mint that ignores the `pubkey` field
  * returns a quote anyone with its id can mint, so a response that does not echo
- * the lock is refused, as is an invoice for a different amount than asked.
+ * the lock is refused, as is an invoice for a different amount than asked, or
+ * one whose expiry cannot be read.
  */
 export async function requestLockedMintQuote(
   mintUrl: string,
@@ -185,10 +239,16 @@ export async function requestLockedMintQuote(
     throw new MintRequestError('Mint returned an invoice for a different amount')
   }
 
+  const invoiceExpiresAt = bolt11ExpiresAt(body.request)
+  if (invoiceExpiresAt === null) throw new MintRequestError('Mint returned an invoice with no readable expiry')
+  // Whichever is later: a mint that reports an earlier time than the invoice
+  // carries must not make a still-payable quote look safe to forget.
+  const mintExpiresAt = typeof body.expiry === 'number' && Number.isFinite(body.expiry) ? Math.floor(body.expiry) : 0
+
   return {
     quoteId: body.quote,
     invoice: body.request,
-    expiresAt: typeof body.expiry === 'number' && Number.isFinite(body.expiry) ? Math.floor(body.expiry) : null,
+    expiresAt: Math.max(invoiceExpiresAt, mintExpiresAt),
   }
 }
 

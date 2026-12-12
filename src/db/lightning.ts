@@ -81,7 +81,7 @@ export async function insertMintQuote(
     walletPubkey: string
     amountSats: number
     comment: string | null
-    expiresAt: number | null
+    expiresAt: number
   },
   now: number
 ): Promise<void> {
@@ -95,19 +95,35 @@ export async function insertMintQuote(
   ).run()
 }
 
-/** A recipient's quotes, oldest first. Claimed ones are included only on request. */
+/** Position of one quote in a recipient's list, for reading the list in pages. */
+export interface MintQuoteCursor {
+  createdAt: number
+  quoteId: string
+  mintUrl: string
+}
+
+/**
+ * A recipient's quotes, oldest first, starting after `after` when given.
+ * Claimed ones are included only on request.
+ */
 export async function listMintQuotes(
   db: D1Database,
   pubkey: string,
-  options: { includeCollected: boolean; limit: number }
+  options: { includeCollected: boolean; limit: number; after?: MintQuoteCursor }
 ): Promise<LightningMintQuote[]> {
-  const filter = options.includeCollected ? '' : 'AND collected_at IS NULL'
+  const conditions = ['pubkey = ?']
+  const params: unknown[] = [pubkey]
+  if (!options.includeCollected) conditions.push('collected_at IS NULL')
+  if (options.after) {
+    conditions.push('(created_at, quote_id, mint_url) > (?, ?, ?)')
+    params.push(options.after.createdAt, options.after.quoteId, options.after.mintUrl)
+  }
   const result = await db.prepare(
     `SELECT * FROM lightning_mint_quotes
-     WHERE pubkey = ? ${filter}
-     ORDER BY created_at ASC, quote_id ASC
+     WHERE ${conditions.join(' AND ')}
+     ORDER BY created_at ASC, quote_id ASC, mint_url ASC
      LIMIT ?`
-  ).bind(pubkey, options.limit).all<LightningMintQuote>()
+  ).bind(...params, options.limit).all<LightningMintQuote>()
   return result.results ?? []
 }
 

@@ -16,6 +16,7 @@ import {
   upsertLightningWallet,
   type LightningMintQuote,
   type LightningWallet,
+  type MintQuoteCursor,
   type MintQuoteRef,
 } from '../db/lightning'
 import {
@@ -26,7 +27,6 @@ import {
   parseWalletPubkey,
   requestLockedMintQuote,
 } from '../utils/lightning'
-import { getSubdomain } from '../utils/subdomain'
 import { canonicalizeUsernameOrNull } from '../utils/validation'
 
 export type LightningBindings = {
@@ -38,7 +38,9 @@ export type LightningBindings = {
   // domain's /.well-known/lnurlp/ path.
   LIGHTNING_ADDRESS_DOMAIN?: string
   // Origin that reaches this Worker's /api routes, used for the callback URL.
-  // Defaults to the origin the lookup request arrived on.
+  // Defaults to the origin the lookup request arrived on, which is only right
+  // when that origin also routes /api/lightning/* here. Set it explicitly once
+  // the lookup is served on a domain whose other paths go elsewhere.
   LIGHTNING_CALLBACK_BASE_URL?: string
   // Largest single payment accepted, in sats.
   LIGHTNING_MAX_SENDABLE_SATS?: string
@@ -99,8 +101,6 @@ type Recipient = { handle: string; pubkey: string; wallet: LightningWallet }
  */
 async function resolveRecipient(c: Ctx, rawName: string, mints: string[]): Promise<Recipient | null> {
   if (mints.length === 0) return null
-  // Addresses live on the apex only; a user subdomain serves that user's profile.
-  if (getSubdomain(new URL(c.req.url).hostname)) return null
 
   const canonical = canonicalizeUsernameOrNull(rawName)
   if (!canonical) return null
@@ -159,6 +159,23 @@ async function authenticated(
     throw error
   }
   return handler(pubkey)
+}
+
+/** Opaque page marker for the quote list: where the previous page ended. */
+function encodeCursor(quote: LightningMintQuote): string {
+  return btoa(JSON.stringify([quote.created_at, quote.quote_id, quote.mint_url]))
+}
+
+function decodeCursor(value: string): MintQuoteCursor | null {
+  try {
+    const parsed: unknown = JSON.parse(atob(value))
+    if (!Array.isArray(parsed) || parsed.length !== 3) return null
+    const [createdAt, quoteId, mintUrl] = parsed
+    if (!Number.isSafeInteger(createdAt) || typeof quoteId !== 'string' || typeof mintUrl !== 'string') return null
+    return { createdAt, quoteId, mintUrl }
+  } catch {
+    return null
+  }
 }
 
 function parseJsonObject(text: string): Record<string, unknown> | null {
@@ -316,12 +333,22 @@ lightningApi.delete('/wallet', (c) => authenticated(c, {}, async (pubkey) => {
 }))
 
 // NIP-98: quotes issued for the caller that its wallet has not yet claimed.
+// Paged, so a run of unpaid invoices cannot hide a paid one behind the first page.
 lightningApi.get('/quotes', (c) => authenticated(c, {}, async (pubkey) => {
+  const cursorParam = c.req.query('cursor')
+  const after = cursorParam ? decodeCursor(cursorParam) : undefined
+  if (after === null) return c.json({ ok: false, error: 'cursor is not valid' }, 400)
+
   const quotes = await listMintQuotes(c.env.DB, pubkey, {
     includeCollected: c.req.query('state') === 'all',
     limit: QUOTE_LIST_LIMIT,
+    after,
   })
-  return c.json({ ok: true, quotes: quotes.map(quoteResponse) })
+  return c.json({
+    ok: true,
+    quotes: quotes.map(quoteResponse),
+    next_cursor: quotes.length === QUOTE_LIST_LIMIT ? encodeCursor(quotes[quotes.length - 1]) : null,
+  })
 }))
 
 // NIP-98: the caller's wallet reports quotes it has claimed, or found unpaid and expired.

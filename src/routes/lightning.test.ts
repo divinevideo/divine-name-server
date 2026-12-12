@@ -6,6 +6,7 @@ import worker from '../index'
 import { createExecutionContext } from '../db/test-helpers'
 import { createSqliteD1, seedUsername, sqliteAvailable, type SqliteDb } from '../db/sqlite-test-helpers'
 import { createTestSigner, nip98Header, type TestSigner } from '../middleware/nip98-test-helpers'
+import { buildInvoice } from '../utils/lightning-test-helpers'
 
 // Importing the worker pulls in the cron path; keep its network code out of these tests.
 vi.mock('../utils/fastly-sync', () => ({
@@ -21,6 +22,8 @@ const MINT = 'https://mint.example.com'
 const WALLET_KEY = '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798'
 const OTHER_WALLET_KEY = 'c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5'
 const API = 'https://names.divine.video/api/lightning'
+// 21 sats, payable for ten minutes from its timestamp.
+const INVOICE = buildInvoice({ amount: '210n', timestamp: 1_800_000_000, expirySeconds: 600 })
 const ctx = createExecutionContext()
 
 type Env = Record<string, unknown>
@@ -69,7 +72,7 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
   }
 
   const goodQuote = (id = 'quote-1') => ({
-    quote: id, request: 'lnbc210n1pexample', state: 'UNPAID', expiry: 1_800_000_000, pubkey: '02' + WALLET_KEY,
+    quote: id, request: INVOICE, state: 'UNPAID', expiry: 1_800_000_600, pubkey: '02' + WALLET_KEY,
   })
 
   async function get(url: string, e: Env = {}) {
@@ -176,15 +179,16 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       expect(res.status).toBe(200)
       expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*')
       expect(res.headers.get('Cache-Control')).toBe('no-store')
-      expect(await res.json()).toEqual({ pr: 'lnbc210n1pexample', routes: [] })
+      expect(await res.json()).toEqual({ pr: INVOICE, routes: [] })
 
       const [url, init] = fetchMock.mock.calls[0]
       expect(url).toBe(`${MINT}/v1/mint/quote/bolt11`)
+      expect(init.redirect).toBe('manual')
       expect(JSON.parse(init.body)).toEqual({ amount: 21, unit: 'sat', pubkey: '02' + WALLET_KEY })
 
       expect(quoteRows()).toEqual([expect.objectContaining({
         mint_url: MINT, quote_id: 'quote-1', pubkey: alice.pubkey, wallet_pubkey: WALLET_KEY,
-        amount_sats: 21, comment: 'nice loop', expires_at: 1_800_000_000, collected_at: null,
+        amount_sats: 21, comment: 'nice loop', expires_at: 1_800_000_600, collected_at: null,
       })])
     })
 
@@ -224,6 +228,24 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       const body = await res.json() as any
       expect(body.status).toBe('ERROR')
       expect(body.pr).toBeUndefined()
+      expect(quoteRows()).toEqual([])
+    })
+
+    it('records the invoice\'s own expiry when the mint reports an earlier one or none', async () => {
+      for (const [id, expiry] of [['early', 1_800_000_060], ['absent', null]] as const) {
+        mintAnswers({ ...goodQuote(id), expiry })
+        expect((await get(`${API}/callback/alice?amount=21000`)).status).toBe(200)
+      }
+      expect(quoteRows().map(row => row.expires_at)).toEqual([1_800_000_600, 1_800_000_600])
+    })
+
+    it('returns no invoice and records nothing when the mint answers with a redirect', async () => {
+      fetchMock.mockResolvedValue(new Response(null, { status: 302, headers: { Location: 'https://elsewhere.example.com/' } }))
+
+      const res = await get(`${API}/callback/alice?amount=21000`)
+
+      expect(res.status).toBe(502)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
       expect(quoteRows()).toEqual([])
     })
 
@@ -401,6 +423,7 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       expect(res.status).toBe(200)
       const body = await res.json() as any
       expect(body.ok).toBe(true)
+      expect(body.next_cursor).toBeNull()
       expect(body.quotes).toEqual([
         {
           mint_url: MINT, quote_id: 'a-open-1', wallet_pubkey: WALLET_KEY, amount_sats: 21,
@@ -417,6 +440,34 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       const res = await signed(alice, 'GET', `${API}/quotes?state=all`)
       const ids = ((await res.json()) as any).quotes.map((quote: any) => quote.quote_id)
       expect(ids).toEqual(['a-open-1', 'a-done', 'a-open-2'])
+    })
+
+    it('pages through more quotes than one response holds, without skipping or repeating any', async () => {
+      const carol = createTestSigner()
+      // 450 quotes, many sharing a creation second, so the page boundary falls inside a tie.
+      for (let i = 0; i < 450; i++) {
+        seedQuote({ quoteId: `c-${String(i).padStart(3, '0')}`, pubkey: carol.pubkey, createdAt: 5000 + Math.floor(i / 7) })
+      }
+
+      const seen: string[] = []
+      let cursor: string | null = null
+      let pages = 0
+      do {
+        const url: string = `${API}/quotes${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''}`
+        const body = await (await signed(carol, 'GET', url)).json() as any
+        seen.push(...body.quotes.map((quote: any) => quote.quote_id))
+        cursor = body.next_cursor
+        pages += 1
+      } while (cursor && pages < 10)
+
+      expect(pages).toBe(3)
+      expect(seen).toHaveLength(450)
+      expect(new Set(seen).size).toBe(450)
+      expect(seen).toEqual([...seen].sort())
+    })
+
+    it('rejects a cursor it did not issue', async () => {
+      expect((await signed(alice, 'GET', `${API}/quotes?cursor=not-a-cursor`)).status).toBe(400)
     })
 
     it('marks the caller\'s quotes claimed and leaves everyone else\'s alone', async () => {

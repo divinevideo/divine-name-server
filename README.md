@@ -136,7 +136,7 @@ Bindings and variables live in `wrangler.toml`.
 | `AP_ACTOR_BASE_URL` | var | Base URL for ActivityPub actor links in WebFinger responses |
 | `LIGHTNING_ALLOWED_MINTS` | var | Comma-separated Cashu mints that Lightning addresses may use. Unset or empty turns Lightning addresses off; an entry that is not a plain `https://` mint URL also turns them off |
 | `LIGHTNING_ADDRESS_DOMAIN` | var | Domain after the `@` in a Lightning address (default `divine.video`) |
-| `LIGHTNING_CALLBACK_BASE_URL` | var | Origin that reaches this Worker's `/api` routes, used in the invoice callback URL (default: the origin the lookup arrived on) |
+| `LIGHTNING_CALLBACK_BASE_URL` | var | Origin that reaches this Worker's `/api` routes, used in the invoice callback URL. Defaults to the origin the lookup arrived on, which is only right when that origin also routes `/api/lightning/*` here; set it explicitly once the lookup is served on the apex |
 | `LIGHTNING_MAX_SENDABLE_SATS` | var | Largest single payment accepted, in sats (default `100000`) |
 
 Routes (Worker + zones) and the cron trigger are also declared in `wrangler.toml`.
@@ -291,7 +291,7 @@ The Worker never holds a balance: the mint releases the ecash only for a signatu
 | `GET` | `/api/lightning/wallet` | NIP-98 | The caller's registered mint and wallet key |
 | `PUT` | `/api/lightning/wallet` | NIP-98 with `payload` tag | Register or replace `{ "mint_url", "wallet_pubkey" }` |
 | `DELETE` | `/api/lightning/wallet` | NIP-98 | Stop the address resolving; issued quotes stay listed |
-| `GET` | `/api/lightning/quotes` | NIP-98 | The caller's unclaimed quotes, oldest first (`?state=all` adds claimed ones) |
+| `GET` | `/api/lightning/quotes` | NIP-98 | The caller's unclaimed quotes, oldest first, 200 per page. `?state=all` adds claimed ones; pass the response's `next_cursor` back as `?cursor=` for the next page |
 | `POST` | `/api/lightning/quotes/collected` | NIP-98 with `payload` tag | Report `{ "quotes": [{ "mint_url", "quote_id" }] }` as claimed |
 
 **Lookup (200):**
@@ -323,7 +323,8 @@ The Worker never holds a balance: the mint releases the ecash only for a signatu
       "expires_at": 1700000600,
       "collected_at": null
     }
-  ]
+  ],
+  "next_cursor": null
 }
 ```
 
@@ -332,15 +333,23 @@ Rules worth knowing:
 - An address resolves only for an active username whose owner has registered a wallet on a mint that is still in the allowlist. Every other case returns the LNURL error shape, `{ "status": "ERROR", "reason": "…" }`, with a 404, so a payer cannot tell an unknown name from one without a wallet.
 - `wallet_pubkey` is the 64-character x-only key (a 66-character compressed key is accepted and stored as x-only). It must be a point on the curve and must not be the account's own Nostr key. Quotes are locked to `02` + that key.
 - `amount` must be a whole number of sats between 1 and the configured maximum. A mint issues whole sats only.
+- `expires_at` is when the invoice stops being payable: the later of the expiry written in the invoice itself and the one the mint reports. An invoice whose expiry cannot be read is not returned to the payer.
+- A request to a mint never follows a redirect; a redirect is treated as a failed request.
+- A client should read every page of `/api/lightning/quotes`, not only the first: unpaid invoices that anyone can request sort ahead of a later paid one.
 - The two writes require the NIP-98 `payload` tag, so the signature commits to the body.
-- A recipient can be issued at most 100 invoices in a rolling hour and can hold at most 1000 unclaimed quotes; past either limit the callback answers 429. These bound database growth and requests to the mint. They do not stop one caller from using up a recipient's allowance, which needs rate limiting at the edge.
+- A recipient can be issued at most 100 invoices in a rolling hour and can hold at most 1000 unclaimed quotes; past either limit the callback answers 429. These bound database growth and requests to the mint. They are checked before the insert without a lock, so concurrent requests can overshoot them slightly.
 - `wallet_pubkey` on a quote is the key it was locked to when it was issued. After a member re-registers with a different key, older quotes still need the older key.
 
 Known limits:
 
+- **Put rate limiting in front of the callback before turning this on.** The per-recipient limits above are not abuse protection. One caller can request 100 unpaid invoices an hour for someone else's address. That uses up the recipient's hourly allowance, and after about ten hours it reaches the 1000-quote cap, which blocks the address until the recipient's app clears the unpaid quotes or the hourly cleanup works through them at 20 per run across all accounts.
+- **Deleting an account discards payments it has not collected.** Account deletion removes the account's registration and all of its quote rows, paid or not. An app should collect waiting payments before starting deletion.
+- **A captured `DELETE /api/lightning/wallet` request can be replayed for 60 seconds.** It carries no body to bind the signature to. The effect is limited to removing that same account's registration, which the app can restore.
+
 - **Invoices do not commit to the lookup metadata.** LUD-06 asks the invoice's description hash to equal the hash of `metadata`. A mint quote cannot carry a description hash, so a payer wallet that enforces that check will refuse to pay. Other services that pay Lightning addresses into ecash work the same way.
 - **No zap receipts.** The lookup does not set `allowsNostr`, so payments arrive as plain Lightning payments, not NIP-57 zaps.
-- **The apex route is not part of this Worker.** `divine.video/.well-known/*` is served by the edge, not by this Worker. Until the edge forwards `/.well-known/lnurlp/*` here, the lookup answers only on hosts routed to this Worker, such as `names.divine.video`.
+- **The apex route is not part of this Worker.** `divine.video/.well-known/*` is served by the edge, not by this Worker. Until the edge forwards `/.well-known/lnurlp/*` here, the lookup answers only on hosts routed to this Worker, such as `names.divine.video`. When it does, `LIGHTNING_CALLBACK_BASE_URL` must point at a host that reaches this Worker's `/api/lightning/*`, or the edge must forward that path too.
+- **User subdomains never reach these routes.** A `GET` on `<user>.divine.video` is answered by the profile handler first, so addresses exist on the address domain only.
 
 ### Admin API (`/api/admin`)
 
@@ -422,7 +431,7 @@ Protected words (system routes, brand and protocol terms) that cannot be claimed
 
 `lightning_wallets` holds one row per account that registered for a Lightning address: its mint URL and wallet public key. It is keyed by account pubkey, not username, so a name that changes hands does not carry the previous owner's wallet.
 
-`lightning_mint_quotes` holds one row per invoice handed to a payer: the mint, the quote id, the recipient, the key the quote was locked to, the amount, and the payer's optional comment. Until the recipient's wallet claims a paid quote, this row is the only record of where the payment is waiting. Rows are removed in three ways only: the hourly cron deletes a quote its mint reports unpaid a day after expiry; it deletes a claimed quote 30 days after the claim; and account deletion removes an account's registration and quotes.
+`lightning_mint_quotes` holds one row per invoice handed to a payer: the mint, the quote id, the recipient, the key the quote was locked to, the amount, and the payer's optional comment. Until the recipient's wallet claims a paid quote, this row is the only record of where the payment is waiting. Rows are removed in three ways only: the hourly cron deletes a quote its mint reports unpaid a day after expiry; it deletes a claimed quote 30 days after the claim; and account deletion removes an account's registration and all of its quotes, including paid ones it has not collected.
 
 Additional tables cover reservations, spent Cashu proofs, username tags, and the Fastly sync queue — see the corresponding migrations.
 
