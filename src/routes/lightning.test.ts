@@ -316,6 +316,21 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
     })
 
     it.each([
+      ['is released', `UPDATE usernames SET status = 'pending-release' WHERE username_canonical = 'alice'`],
+      ['passes to another account', `UPDATE usernames SET pubkey = '${'b'.repeat(64)}' WHERE username_canonical = 'alice'`],
+    ])('does not store or return a quote if the name %s before the mint replies', async (_label, change) => {
+      fetchMock.mockImplementationOnce(async () => {
+        sqlite.exec(change)
+        return Response.json(goodQuote())
+      })
+
+      const res = await get(`${API}/callback/alice?amount=21000`)
+
+      expect(res.status).toBe(404)
+      expect(quoteRows()).toEqual([])
+    })
+
+    it.each([
       ['is missing', ''],
       ['is not a number', '?amount=abc'],
       ['is not a whole number of sats', '?amount=21500'],
