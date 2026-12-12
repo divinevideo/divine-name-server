@@ -10,11 +10,11 @@ const mocks = vi.hoisted(() => ({
   getReleaseAttemptById: vi.fn(),
   rollbackReleaseAttempt: vi.fn(),
   reconcileUsernameFastly: vi.fn(),
-  deleteLightningRegistrationForPubkey: vi.fn(),
+  removeLightningDataForDeletedAccount: vi.fn(),
 }))
 vi.mock('../db/lightning', async () => ({
   ...await vi.importActual<typeof import('../db/lightning')>('../db/lightning'),
-  deleteLightningRegistrationForPubkey: mocks.deleteLightningRegistrationForPubkey,
+  removeLightningDataForDeletedAccount: mocks.removeLightningDataForDeletedAccount,
 }))
 vi.mock('../db/queries', async () => ({
   ...await vi.importActual<typeof import('../db/queries')>('../db/queries'),
@@ -81,38 +81,17 @@ describe('internal deletion finalization', () => {
     const app = new Hono(); app.route('/api/internal', internalDeletion)
     const db = {} as D1Database
     for (const outcome of ['transitioned', 'replayed']) {
-      mocks.deleteLightningRegistrationForPubkey.mockClear()
+      mocks.removeLightningDataForDeletedAccount.mockClear()
       mocks.finalizeReleaseAttempt.mockResolvedValue({ outcome, attempt, username })
       const response = await app.fetch(request(), { DB: db, DELETION_COORDINATOR_TOKEN: 'secret' }, createExecutionContext())
       expect(response.status).toBe(200)
-      expect(mocks.deleteLightningRegistrationForPubkey).toHaveBeenCalledExactlyOnceWith(db, attempt.pubkey)
+      expect(mocks.removeLightningDataForDeletedAccount).toHaveBeenCalledExactlyOnceWith(db, attempt.pubkey)
     }
-  })
-
-  it('removes Lightning address data under the lowercase key registrations use', async () => {
-    const upper = { ...attempt, pubkey: 'AB'.repeat(32) }
-    mocks.finalizeReleaseAttempt.mockResolvedValue({ outcome: 'transitioned', attempt: upper, username })
-    const app = new Hono(); app.route('/api/internal', internalDeletion)
-    const db = {} as D1Database
-    const response = await app.fetch(request(), { DB: db, DELETION_COORDINATOR_TOKEN: 'secret' }, createExecutionContext())
-    expect(response.status).toBe(200)
-    expect(mocks.deleteLightningRegistrationForPubkey).toHaveBeenCalledExactlyOnceWith(db, 'ab'.repeat(32))
-  })
-
-  it('still finalizes when the Lightning tables have not been created yet', async () => {
-    mocks.finalizeReleaseAttempt.mockResolvedValue({ outcome: 'transitioned', attempt, username })
-    mocks.deleteLightningRegistrationForPubkey.mockRejectedValueOnce(
-      new Error('D1_ERROR: no such table: lightning_wallets: SQLITE_ERROR')
-    )
-    const app = new Hono(); app.route('/api/internal', internalDeletion)
-    const response = await app.fetch(request(), { DB: {} as D1Database, DELETION_COORDINATOR_TOKEN: 'secret' }, createExecutionContext())
-    expect(response.status).toBe(200)
-    expect(mocks.reconcileUsernameFastly).toHaveBeenCalledTimes(1)
   })
 
   it('reports failure, so the coordinator retries, when Lightning address data cannot be removed', async () => {
     mocks.finalizeReleaseAttempt.mockResolvedValue({ outcome: 'transitioned', attempt, username })
-    mocks.deleteLightningRegistrationForPubkey.mockRejectedValueOnce(new Error('database unavailable'))
+    mocks.removeLightningDataForDeletedAccount.mockRejectedValueOnce(new Error('database unavailable'))
     const app = new Hono(); app.route('/api/internal', internalDeletion)
     const response = await app.fetch(request(), { DB: {} as D1Database, DELETION_COORDINATOR_TOKEN: 'secret' }, createExecutionContext())
     expect(response.status).toBe(500)
@@ -123,7 +102,7 @@ describe('internal deletion finalization', () => {
     const app = new Hono(); app.route('/api/internal', internalDeletion)
     const response = await app.fetch(request(), { DB: {} as D1Database, DELETION_COORDINATOR_TOKEN: 'secret' }, createExecutionContext())
     expect(response.status).toBe(409)
-    expect(mocks.deleteLightningRegistrationForPubkey).not.toHaveBeenCalled()
+    expect(mocks.removeLightningDataForDeletedAccount).not.toHaveBeenCalled()
   })
 
   it('does not require the unrelated ATProto credential when mounted in the worker', async () => {

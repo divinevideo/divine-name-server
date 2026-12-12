@@ -290,7 +290,7 @@ The Worker never holds a balance: the mint releases the ecash only for a signatu
 | `GET` | `/.well-known/lnurlp/<name>` | none | LNURL-pay lookup document (LUD-06, LUD-16) |
 | `GET` | `/api/lightning/callback/<name>?amount=<msat>&comment=<text>` | none | Returns `{ "pr": "<invoice>", "routes": [] }` |
 | `GET` | `/api/lightning/wallet` | NIP-98 | The caller's registered mint and wallet key |
-| `PUT` | `/api/lightning/wallet` | NIP-98 with `payload` tag | Register or replace `{ "mint_url", "wallet_pubkey" }` |
+| `PUT` | `/api/lightning/wallet` | NIP-98 with `payload` tag | Register or replace `{ "mint_url", "wallet_pubkey" }`. Needs an active username: `409` with `code: "no_active_username"` otherwise |
 | `DELETE` | `/api/lightning/wallet` | NIP-98 | Stop the address resolving; issued quotes stay listed |
 | `GET` | `/api/lightning/quotes` | NIP-98 | The caller's unclaimed quotes, oldest first, 200 per page. `?state=all` adds claimed ones; pass the response's `next_cursor` back as `?cursor=` for the next page |
 | `POST` | `/api/lightning/quotes/collected` | NIP-98 with `payload` tag | Report `{ "quotes": [{ "mint_url", "quote_id" }] }` as claimed |
@@ -338,6 +338,8 @@ Rules worth knowing:
 - A request to a mint never follows a redirect; a redirect is treated as a failed request.
 - A client should read every page of `/api/lightning/quotes`, not only the first: unpaid invoices that anyone can request sort ahead of a later paid one. `next_cursor` is URL-safe and can be placed in the query as it is; the NIP-98 event's `u` tag must be the full URL including that query. A quote created while a client is partway through the pages can be missed on that pass and appears on the next one, so a client should list again later rather than treat one pass as final.
 - The two writes require the NIP-98 `payload` tag, so the signature commits to the body.
+- A NIP-98 signature is accepted for 300 seconds, as on the username routes, because a hosted signer can take tens of seconds to sign after the event is stamped. `DELETE /api/lightning/wallet` is the exception at 60 seconds: it has no body for the signature to commit to.
+- Registration needs an active username. A registration with no name could never resolve and would never be removed, since account deletion starts from a username.
 - Limits on the callback, each answered with 429: one client address can request 30 invoices a minute in total and 5 a minute for any one recipient (Cloudflare rate limiting, counted per location, so approximate); one recipient can be issued 400 invoices in a rolling hour across all callers, and can have at most 500 unclaimed invoices that are still payable. Expired unclaimed invoices do not count, so an address that was flooded recovers by itself as the invoices expire. The two per-recipient limits count invoices issued, not requests made: a callback whose mint request fails, or whose answer fails a check, records nothing and counts toward neither. Requests to a mint are bounded by the per-client limits, which are checked before the mint is called. The per-recipient counts are read before the insert without a lock, so concurrent requests can overshoot them slightly.
 - `wallet_pubkey` on a quote is the key it was locked to when it was issued. After a member re-registers with a different key, older quotes still need the older key.
 

@@ -3,7 +3,7 @@
 
 import { Hono } from 'hono'
 import { type UsernameReleaseAttempt, finalizeReleaseAttempt, getReleaseAttemptById, rollbackReleaseAttempt } from '../db/queries'
-import { deleteLightningRegistrationForPubkey } from '../db/lightning'
+import { removeLightningDataForDeletedAccount } from '../db/lightning'
 import { requireServiceToken } from '../middleware/service-auth'
 import { reconcileUsernameFastly } from '../utils/username-fastly-reconcile'
 
@@ -94,15 +94,7 @@ internalDeletion.post('/username/release/finalize', async (c) => {
     // has not claimed are kept: one may hold a payment its key can still collect.
     // A failure here returns 500 and the coordinator's retry replays the
     // finalized attempt back through this step.
-    try {
-      await deleteLightningRegistrationForPubkey(c.env.DB, result.attempt.pubkey.toLowerCase())
-    } catch (error) {
-      // Migrations are applied by hand, separately from deploys. If this code is
-      // live before its tables exist there is nothing to remove, and failing
-      // here would stall every account deletion until someone noticed.
-      if (!/no such table: lightning_/i.test(String(error))) throw error
-      console.error('Lightning tables are missing; apply migration 0019:', error)
-    }
+    await removeLightningDataForDeletedAccount(c.env.DB, result.attempt.pubkey)
     await reconcileUsernameFastly(c.env, result.attempt.username_canonical)
     return c.json({ ok: true, attempt_id: result.attempt.attempt_id, state: 'finalized' })
   } catch (error) {

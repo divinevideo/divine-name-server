@@ -3,7 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { applyMigrations, asD1, createSqlite, createSqliteD1, sqliteAvailable, type SqliteDb } from './sqlite-test-helpers'
-import { deleteLightningRegistrationForPubkey } from './lightning'
+import { deleteLightningRegistrationForPubkey, removeLightningDataForDeletedAccount } from './lightning'
 
 const MINT = 'https://mint.example.com'
 const OWNER = 'a'.repeat(64)
@@ -63,11 +63,33 @@ describe.skipIf(!sqliteAvailable())('deleteLightningRegistrationForPubkey', () =
     ])
   })
 
-  it('fails with a recognizable error when the tables do not exist yet', async () => {
+})
+
+describe.skipIf(!sqliteAvailable())('removeLightningDataForDeletedAccount', () => {
+  it('removes the registration stored under the lowercase key, whatever case it is given', async () => {
+    const { db, sqlite } = createSqliteD1()
+    sqlite.prepare(
+      'INSERT INTO lightning_wallets (pubkey, mint_url, wallet_pubkey, created_at, updated_at) VALUES (?, ?, ?, 1, 1)'
+    ).run('ab'.repeat(32), MINT, 'c'.repeat(64))
+
+    await removeLightningDataForDeletedAccount(db, 'AB'.repeat(32))
+
+    expect(sqlite.prepare('SELECT COUNT(*) AS n FROM lightning_wallets').get()).toEqual({ n: 0 })
+    sqlite.close()
+  })
+
+  it('counts as done when migration 0019 has not been applied yet', async () => {
     const bare = createSqlite()
     applyMigrations(bare, { stopBefore: '0019' })
-    // The account-deletion route relies on this wording to tell "not migrated yet" from a real failure.
-    await expect(deleteLightningRegistrationForPubkey(asD1(bare), OWNER)).rejects.toThrow(/no such table: lightning_/)
+    await expect(removeLightningDataForDeletedAccount(asD1(bare), OWNER)).resolves.toBeUndefined()
     bare.close()
+  })
+
+  it('throws when the tables exist and the delete fails, so the caller is retried', async () => {
+    const { db, sqlite } = createSqliteD1()
+    // The registration table is there, so this is a real failure, not a missing migration.
+    sqlite.exec('ALTER TABLE lightning_mint_quotes RENAME TO lightning_mint_quotes_away')
+    await expect(removeLightningDataForDeletedAccount(db, OWNER)).rejects.toThrow(/lightning_mint_quotes/)
+    sqlite.close()
   })
 })

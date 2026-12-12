@@ -182,10 +182,18 @@ function quoteResponse(quote: LightningMintQuote) {
   }
 }
 
+// A hosted (Keycast) signer stamps the event before a remote signing call that
+// can take tens of seconds, so the default 60 s window rejects requests the
+// account did make. The username routes allow 300 s for the same reason.
+const NIP98_MAX_AGE_SECONDS = 300
+// DELETE has no body for the signature to commit to, so a captured header
+// could be replayed as it stands. It keeps the short window.
+const NIP98_UNBOUND_WRITE_MAX_AGE_SECONDS = 60
+
 /** Run a NIP-98-authenticated handler, turning an auth failure into a 401. */
 async function authenticated(
   c: Ctx,
-  options: { body?: string; requirePayload?: boolean },
+  options: { body?: string; requirePayload?: boolean; maxAgeSeconds?: number },
   handler: (pubkey: string) => Promise<Response>
 ): Promise<Response> {
   let pubkey: string
@@ -195,7 +203,7 @@ async function authenticated(
       c.req.method,
       new URL(c.req.url).toString(),
       options.body,
-      60,
+      options.maxAgeSeconds ?? NIP98_MAX_AGE_SECONDS,
       { requirePayload: options.requirePayload }
     )).toLowerCase()
   } catch (error) {
@@ -390,13 +398,20 @@ lightningApi.put('/wallet', async (c) => {
       }, 400)
     }
 
+    // No username, no address: a registration could never resolve, and nothing
+    // would ever remove it, because account deletion starts from a username.
+    const username = await getUsernameByPubkey(c.env.DB, pubkey)
+    if (!username || username.status !== 'active') {
+      return c.json({ ok: false, error: 'Claim a username before registering a wallet', code: 'no_active_username' }, 409)
+    }
+
     const wallet = await upsertLightningWallet(c.env.DB, { pubkey, mintUrl, walletPubkey }, Math.floor(Date.now() / 1000))
     return c.json({ ok: true, wallet: walletResponse(wallet), lightning_address: await lightningAddressFor(c, pubkey) })
   })
 })
 
 // NIP-98: stop the caller's address resolving. Quotes already issued stay listed.
-lightningApi.delete('/wallet', (c) => authenticated(c, {}, async (pubkey) => {
+lightningApi.delete('/wallet', (c) => authenticated(c, { maxAgeSeconds: NIP98_UNBOUND_WRITE_MAX_AGE_SECONDS }, async (pubkey) => {
   const removed = await deleteLightningWallet(c.env.DB, pubkey)
   return c.json({ ok: true, removed })
 }))

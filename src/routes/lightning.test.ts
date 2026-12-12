@@ -521,11 +521,23 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
         .toEqual({ mint_url: MINT, wallet_pubkey: WALLET_KEY })
     })
 
-    it('reports no address for an account without an active username', async () => {
+    it('refuses an account with no active username, and stores nothing for it', async () => {
       const stranger = createTestSigner()
       const res = await signed(stranger, 'PUT', url, { mint_url: MINT, wallet_pubkey: WALLET_KEY })
-      expect(res.status).toBe(200)
-      expect((await res.json() as any).lightning_address).toBeNull()
+      expect(res.status).toBe(409)
+      expect((await res.json() as any).code).toBe('no_active_username')
+      expect(sqlite.prepare('SELECT COUNT(*) AS n FROM lightning_wallets').get()).toEqual({ n: 0 })
+    })
+
+    it('accepts a signature made up to five minutes ago, as a hosted signer can produce', async () => {
+      const body = JSON.stringify({ mint_url: MINT, wallet_pubkey: WALLET_KEY })
+      const send = async (ageSeconds: number) => worker.fetch(new Request(url, {
+        method: 'PUT', body,
+        headers: { Authorization: await nip98Header(alice, 'PUT', url, { body, createdAt: Math.floor(Date.now() / 1000) - ageSeconds }) },
+      }), env(), ctx)
+
+      expect((await send(240)).status).toBe(200)
+      expect((await send(400)).status).toBe(401)
     })
 
     it('replaces an earlier registration', async () => {
@@ -601,6 +613,14 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       expect(sqlite.prepare('SELECT COUNT(*) AS n FROM lightning_wallets').get()).toEqual({ n: 0 })
       expect(quoteRows()).toHaveLength(1)
       expect((await get('https://divine.video/.well-known/lnurlp/alice')).status).toBe(404)
+    })
+
+    it('gives the unbound DELETE only a one-minute window', async () => {
+      seedWallet(alice.pubkey)
+      const stale = await nip98Header(alice, 'DELETE', url, { createdAt: Math.floor(Date.now() / 1000) - 120 })
+      const res = await worker.fetch(new Request(url, { method: 'DELETE', headers: { Authorization: stale } }), env(), ctx)
+      expect(res.status).toBe(401)
+      expect(sqlite.prepare('SELECT COUNT(*) AS n FROM lightning_wallets').get()).toEqual({ n: 1 })
     })
 
     it('requires a signature', async () => {
@@ -777,7 +797,7 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       return (sqlite.prepare('SELECT status FROM usernames WHERE username_canonical = ?').get(name) as any).status
     }
 
-    it('removes the account\'s registration and every quote, and nobody else\'s', async () => {
+    it('removes the account\'s registration and claimed quotes, keeps its unclaimed ones, and touches nobody else\'s', async () => {
       const bob = createTestSigner()
       seedUsername(sqlite, { name: 'bob', pubkey: bob.pubkey })
       seedWallet(alice.pubkey)
@@ -791,8 +811,13 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       expect(res.status).toBe(200)
       expect(await res.json()).toMatchObject({ released: true, status: 'burned' })
       expect(statusOf('alice')).toBe('burned')
-      expect(lightningRowsFor(alice.pubkey)).toEqual({ wallets: 0, quotes: 0 })
+      expect(lightningRowsFor(alice.pubkey)).toEqual({ wallets: 0, quotes: 1 })
+      expect(quoteRows().filter(row => row.pubkey === alice.pubkey).map(row => row.quote_id)).toEqual(['unclaimed'])
       expect(lightningRowsFor(bob.pubkey)).toEqual({ wallets: 1, quotes: 1 })
+
+      // The deleted account's key can still find the payment that may be waiting.
+      const listed = await signed(alice, 'GET', `${API}/quotes`)
+      expect(((await listed.json()) as any).quotes.map((quote: any) => quote.quote_id)).toEqual(['unclaimed'])
     })
 
     it('leaves the name active when Lightning data cannot be removed, so a retry removes both', async () => {
@@ -810,7 +835,7 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
 
       expect(retried.status).toBe(200)
       expect(statusOf('alice')).toBe('burned')
-      expect(lightningRowsFor(alice.pubkey)).toEqual({ wallets: 0, quotes: 0 })
+      expect(lightningRowsFor(alice.pubkey)).toEqual({ wallets: 0, quotes: 1 })
     })
 
     it('leaves Lightning data alone when the caller names a username it does not own', async () => {

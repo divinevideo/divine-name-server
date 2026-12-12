@@ -254,3 +254,22 @@ export async function deleteLightningRegistrationForPubkey(db: D1Database, pubke
     db.prepare('UPDATE lightning_mint_quotes SET comment = NULL WHERE pubkey = ? AND collected_at IS NULL').bind(pubkey),
   ])
 }
+
+/**
+ * The Lightning step of account deletion, for every route that deletes an account.
+ *
+ * Any failure is thrown, so the caller can stop and be retried, with one
+ * exception. Migrations are applied by hand, separately from deploys, and if
+ * this code is live before migration 0019 has run there is nothing to remove.
+ * Failing then would stall every account deletion until someone noticed, so a
+ * missing `lightning_wallets` table, the first one the step touches, is logged
+ * and treated as done.
+ */
+export async function removeLightningDataForDeletedAccount(db: D1Database, pubkey: string): Promise<void> {
+  try {
+    await deleteLightningRegistrationForPubkey(db, pubkey.toLowerCase())
+  } catch (error) {
+    if (!/no such table: lightning_wallets/i.test(String(error))) throw error
+    console.error('Lightning tables are missing; apply migration 0019:', error)
+  }
+}
