@@ -61,7 +61,6 @@ binding = "DB"
 database_name = "divine-name-server-db"
 database_id = "e7e081c4-830d-449c-9de5-d93eaacefb34"
 
-# Hourly reconciliation of D1 -> Fastly KV
 # Lightning addresses (off until LIGHTNING_ALLOWED_MINTS is set; see README).
 # Per-client limits on the invoice callback, which is unauthenticated and makes
 # one request to a mint per call. Counted per Cloudflare location, so they are
@@ -87,6 +86,7 @@ namespace_id = "13302"
   limit = 5
   period = 60
 
+# Hourly reconciliation of D1 -> Fastly KV
 [triggers]
 crons = ["0 * * * *"]
 
