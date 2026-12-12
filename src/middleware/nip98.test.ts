@@ -3,6 +3,7 @@
 
 import { describe, it, expect } from 'vitest'
 import { verifyNip98Event } from './nip98'
+import { createTestSigner, nip98Header } from './nip98-test-helpers'
 
 describe('verifyNip98Event', () => {
   it('should reject if Authorization header missing', async () => {
@@ -28,4 +29,50 @@ describe('verifyNip98Event', () => {
 
   // More comprehensive tests would require generating valid Nostr events
   // For now, we verify the basic structure works
+})
+
+describe('verifyNip98Event with a signed event', () => {
+  const url = 'https://example.com/api/thing'
+  const body = '{"value":1}'
+
+  it('returns the signer pubkey for a valid request', async () => {
+    const signer = createTestSigner()
+    const headers = new Headers({ Authorization: await nip98Header(signer, 'PUT', url, { body }) })
+    expect(await verifyNip98Event(headers, 'PUT', url, body)).toBe(signer.pubkey)
+  })
+
+  it('rejects a body that differs from the signed payload hash', async () => {
+    const signer = createTestSigner()
+    const headers = new Headers({ Authorization: await nip98Header(signer, 'PUT', url, { body }) })
+    await expect(verifyNip98Event(headers, 'PUT', url, '{"value":2}')).rejects.toThrow('Payload hash mismatch')
+  })
+
+  it('accepts a body with no payload tag by default', async () => {
+    const signer = createTestSigner()
+    const headers = new Headers({
+      Authorization: await nip98Header(signer, 'PUT', url, { body, omitPayloadTag: true }),
+    })
+    expect(await verifyNip98Event(headers, 'PUT', url, body)).toBe(signer.pubkey)
+  })
+
+  it('rejects a missing payload tag when the caller requires one', async () => {
+    const signer = createTestSigner()
+    const headers = new Headers({
+      Authorization: await nip98Header(signer, 'PUT', url, { body, omitPayloadTag: true }),
+    })
+    await expect(verifyNip98Event(headers, 'PUT', url, body, 60, { requirePayload: true }))
+      .rejects.toThrow('Payload tag is required')
+  })
+
+  it('accepts a matching payload tag when the caller requires one', async () => {
+    const signer = createTestSigner()
+    const headers = new Headers({ Authorization: await nip98Header(signer, 'PUT', url, { body }) })
+    expect(await verifyNip98Event(headers, 'PUT', url, body, 60, { requirePayload: true })).toBe(signer.pubkey)
+  })
+
+  it('rejects a request signed for a different URL', async () => {
+    const signer = createTestSigner()
+    const headers = new Headers({ Authorization: await nip98Header(signer, 'PUT', url + '/other', { body }) })
+    await expect(verifyNip98Event(headers, 'PUT', url, body)).rejects.toThrow('URL tag mismatch')
+  })
 })
