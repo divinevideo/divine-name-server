@@ -220,13 +220,20 @@ describe('requestLockedMintQuote', () => {
     ['a control character', 'quote\nid'],
     ['a character outside ASCII', 'quote-✓'],
     ['more than 255 characters', 'q'.repeat(256)],
+    ['a slash', 'quote/id'],
+    ['a question mark', 'quote?id'],
+    ['a hash', 'quote#id'],
+    ['a percent sign', 'quote%2Fid'],
+    ['a backslash', 'quote\\id'],
+    ['only a dot', '.'],
+    ['only two dots', '..'],
   ])('refuses a quote id containing %s', async (_label, quote) => {
     stubMint({ ...goodQuote, quote })
     await expect(requestLockedMintQuote(MINT, VALID_X, 21)).rejects.toThrow(MintRequestError)
   })
 
   it('accepts the quote id shapes mints use', async () => {
-    for (const quote of ['3f2504e0-4f89-11d3-9a0c-0305e82c3301', 'TLnQ2Xb_-kqZ8v1w', 'q'.repeat(255)]) {
+    for (const quote of ['3f2504e0-4f89-11d3-9a0c-0305e82c3301', 'TLnQ2Xb_-kqZ8v1w', 'q.1...2', 'q'.repeat(255)]) {
       stubMint({ ...goodQuote, quote })
       expect((await requestLockedMintQuote(MINT, VALID_X, 21)).quoteId).toBe(quote)
     }

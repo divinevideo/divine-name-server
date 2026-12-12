@@ -189,8 +189,18 @@ async function mintFetch(url: string, init: RequestInit = {}): Promise<Response>
   })
 }
 
-/** Printable ASCII without spaces, at most 255 characters. */
+/**
+ * Printable ASCII without spaces, at most 255 characters, and nothing that
+ * would make the id name a different path when a wallet puts it in a request
+ * to the mint. The member's wallet skips any other id, so an invoice for one
+ * could be paid and never collected.
+ */
 const QUOTE_ID_PATTERN = /^[\x21-\x7e]{1,255}$/
+const QUOTE_ID_PATH_CHARACTERS = /[/?#%\\]/
+
+function isUsableQuoteId(id: string): boolean {
+  return QUOTE_ID_PATTERN.test(id) && !QUOTE_ID_PATH_CHARACTERS.test(id) && id !== '.' && id !== '..'
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -243,7 +253,7 @@ export async function requestLockedMintQuote(
   if (typeof body.quote !== 'string' || !body.quote) throw new MintRequestError('Mint returned no quote id')
   // The id is stored, listed to the recipient's app and placed in a URL path.
   // Mints issue short opaque tokens; anything else is not worth carrying.
-  if (!QUOTE_ID_PATTERN.test(body.quote)) throw new MintRequestError('Mint returned an unusable quote id')
+  if (!isUsableQuoteId(body.quote)) throw new MintRequestError('Mint returned an unusable quote id')
   if (typeof body.request !== 'string' || !body.request) throw new MintRequestError('Mint returned no invoice')
   if (typeof body.pubkey !== 'string' || body.pubkey.toLowerCase() !== lockKey) {
     throw new MintRequestError('Mint did not lock the quote to the wallet key')
