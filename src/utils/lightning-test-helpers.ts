@@ -16,20 +16,20 @@ function tag(type: string, data: number[]): number[] {
 /**
  * An invoice for `amount` (the BOLT11 amount with its multiplier, such as `210n`
  * for 21 sats) created at `timestamp`. Omit `expirySeconds` to leave the expiry
- * field out, which BOLT11 defines as one hour.
+ * field out, which BOLT11 defines as one hour. Pass a list to write several
+ * expiry fields in that order.
  */
 export function buildInvoice(options: {
   amount: string
   timestamp: number
-  expirySeconds?: number
+  expirySeconds?: number | number[]
   prefix?: string
 }): string {
   const data = [
     ...groups(options.timestamp, 7),
     ...tag('p', new Array(52).fill(0)),
-    ...(options.expirySeconds === undefined
-      ? []
-      : tag('x', groups(options.expirySeconds, Math.max(1, Math.ceil(Math.log2(options.expirySeconds + 1) / 5))))),
+    ...[options.expirySeconds ?? []].flat().flatMap(seconds =>
+      tag('x', groups(seconds, Math.max(1, Math.ceil(Math.log2(seconds + 1) / 5))))),
     ...new Array(104).fill(0),
   ]
   return `${options.prefix ?? 'lnbc'}${options.amount}1${data.map(g => CHARSET[g]).join('')}qqqqqq`

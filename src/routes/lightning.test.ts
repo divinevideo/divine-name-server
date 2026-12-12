@@ -128,6 +128,13 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       expect(doc.allowsNostr).toBeUndefined()
     })
 
+    it('resolves a name whose stored account key is not lowercase', async () => {
+      const bob = createTestSigner()
+      seedUsername(sqlite, { name: 'bob', pubkey: bob.pubkey.toUpperCase() })
+      seedWallet(bob.pubkey)
+      expect((await get('https://divine.video/.well-known/lnurlp/bob')).status).toBe(200)
+    })
+
     it('answers on the names host and for a mixed-case name', async () => {
       seedWallet(alice.pubkey)
       const res = await get('https://names.divine.video/.well-known/lnurlp/Alice')
@@ -450,6 +457,7 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       }
 
       const seen: string[] = []
+      const cursors: string[] = []
       let cursor: string | null = null
       let pages = 0
       do {
@@ -457,13 +465,34 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
         const body = await (await signed(carol, 'GET', url)).json() as any
         seen.push(...body.quotes.map((quote: any) => quote.quote_id))
         cursor = body.next_cursor
+        if (cursor) cursors.push(cursor)
         pages += 1
       } while (cursor && pages < 10)
 
       expect(pages).toBe(3)
+      expect(cursors.every(value => /^[A-Za-z0-9_-]+$/.test(value))).toBe(true)
       expect(seen).toHaveLength(450)
       expect(new Set(seen).size).toBe(450)
       expect(seen).toEqual([...seen].sort())
+    })
+
+    it('still pages when the row at a page boundary has a quote id outside Latin-1', async () => {
+      const dave = createTestSigner()
+      // Sorts last among 200 rows sharing a creation time, so it becomes the cursor.
+      for (let i = 0; i < 199; i++) seedQuote({ quoteId: `d-${String(i).padStart(3, '0')}`, pubkey: dave.pubkey, createdAt: 7000 })
+      seedQuote({ quoteId: 'z-✓-日本', pubkey: dave.pubkey, createdAt: 7000 })
+      seedQuote({ quoteId: 'paid-after-the-boundary', pubkey: dave.pubkey, createdAt: 7001 })
+
+      const first = await signed(dave, 'GET', `${API}/quotes`)
+      expect(first.status).toBe(200)
+      const firstBody = await first.json() as any
+      expect(firstBody.quotes).toHaveLength(200)
+      expect(firstBody.quotes[199].quote_id).toBe('z-✓-日本')
+
+      // Deliberately not URL-encoded: the cursor must survive being pasted into a query as-is.
+      const second = await signed(dave, 'GET', `${API}/quotes?cursor=${firstBody.next_cursor}`)
+      expect(second.status).toBe(200)
+      expect(((await second.json()) as any).quotes.map((quote: any) => quote.quote_id)).toEqual(['paid-after-the-boundary'])
     })
 
     it('rejects a cursor it did not issue', async () => {

@@ -89,6 +89,16 @@ describe('internal deletion finalization', () => {
     }
   })
 
+  it('removes Lightning address data under the lowercase key registrations use', async () => {
+    const upper = { ...attempt, pubkey: 'AB'.repeat(32) }
+    mocks.finalizeReleaseAttempt.mockResolvedValue({ outcome: 'transitioned', attempt: upper, username })
+    const app = new Hono(); app.route('/api/internal', internalDeletion)
+    const db = {} as D1Database
+    const response = await app.fetch(request(), { DB: db, DELETION_COORDINATOR_TOKEN: 'secret' }, createExecutionContext())
+    expect(response.status).toBe(200)
+    expect(mocks.deleteLightningDataForPubkey).toHaveBeenCalledExactlyOnceWith(db, 'ab'.repeat(32))
+  })
+
   it('reports failure, so the coordinator retries, when Lightning address data cannot be removed', async () => {
     mocks.finalizeReleaseAttempt.mockResolvedValue({ outcome: 'transitioned', attempt, username })
     mocks.deleteLightningDataForPubkey.mockRejectedValueOnce(new Error('database unavailable'))

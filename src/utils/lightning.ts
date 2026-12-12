@@ -160,20 +160,21 @@ export function bolt11ExpiresAt(invoice: string): number | null {
   if (fieldsEnd < BOLT11_TIMESTAMP_GROUPS) return null
 
   const timestamp = groupsToNumber(data.slice(0, BOLT11_TIMESTAMP_GROUPS))
-  let expiry = BOLT11_DEFAULT_EXPIRY_SECONDS
+  let expiry: number | null = null
   let position = BOLT11_TIMESTAMP_GROUPS
   while (position + 3 <= fieldsEnd) {
     const length = data[position + 1] * 32 + data[position + 2]
     const end = position + 3 + length
     if (end > fieldsEnd) return null
-    if (BECH32_CHARSET[data[position]] === 'x') {
+    // BOLT11 puts the preferred field first, and payers ignore a repeat.
+    if (BECH32_CHARSET[data[position]] === 'x' && expiry === null) {
       expiry = groupsToNumber(data.slice(position + 3, end))
     }
     position = end
   }
   if (position !== fieldsEnd) return null
 
-  const expiresAt = timestamp + expiry
+  const expiresAt = timestamp + (expiry ?? BOLT11_DEFAULT_EXPIRY_SECONDS)
   return Number.isSafeInteger(expiresAt) ? expiresAt : null
 }
 
@@ -187,6 +188,9 @@ async function mintFetch(url: string, init: RequestInit = {}): Promise<Response>
     signal: AbortSignal.timeout(MINT_REQUEST_TIMEOUT_MS),
   })
 }
+
+/** Printable ASCII without spaces, at most 255 characters. */
+const QUOTE_ID_PATTERN = /^[\x21-\x7e]{1,255}$/
 
 export interface LockedMintQuote {
   quoteId: string
@@ -231,6 +235,9 @@ export async function requestLockedMintQuote(
   }
 
   if (typeof body.quote !== 'string' || !body.quote) throw new MintRequestError('Mint returned no quote id')
+  // The id is stored, listed to the recipient's app and placed in a URL path.
+  // Mints issue short opaque tokens; anything else is not worth carrying.
+  if (!QUOTE_ID_PATTERN.test(body.quote)) throw new MintRequestError('Mint returned an unusable quote id')
   if (typeof body.request !== 'string' || !body.request) throw new MintRequestError('Mint returned no invoice')
   if (typeof body.pubkey !== 'string' || body.pubkey.toLowerCase() !== lockKey) {
     throw new MintRequestError('Mint did not lock the quote to the wallet key')

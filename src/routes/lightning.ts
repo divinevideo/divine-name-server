@@ -107,10 +107,13 @@ async function resolveRecipient(c: Ctx, rawName: string, mints: string[]): Promi
   const username = await getUsernameByName(c.env.DB, canonical)
   if (!username || username.status !== 'active' || !username.pubkey) return null
 
-  const wallet = await getLightningWallet(c.env.DB, username.pubkey)
+  // Registrations are keyed by the lowercase key NIP-98 verifies; older username
+  // rows are not guaranteed to store theirs in lowercase.
+  const pubkey = username.pubkey.toLowerCase()
+  const wallet = await getLightningWallet(c.env.DB, pubkey)
   if (!wallet || !mints.includes(wallet.mint_url)) return null
 
-  return { handle: username.username_canonical || username.name, pubkey: username.pubkey, wallet }
+  return { handle: username.username_canonical || username.name, pubkey, wallet }
 }
 
 async function lightningAddressFor(c: Ctx, pubkey: string): Promise<string | null> {
@@ -161,14 +164,24 @@ async function authenticated(
   return handler(pubkey)
 }
 
-/** Opaque page marker for the quote list: where the previous page ended. */
+/**
+ * Opaque page marker for the quote list: where the previous page ended.
+ * URL-safe base64 of UTF-8, so it survives a query string unescaped and cannot
+ * fail on a stored id that is not Latin-1.
+ */
 function encodeCursor(quote: LightningMintQuote): string {
-  return btoa(JSON.stringify([quote.created_at, quote.quote_id, quote.mint_url]))
+  const bytes = new TextEncoder().encode(JSON.stringify([quote.created_at, quote.quote_id, quote.mint_url]))
+  let binary = ''
+  for (const byte of bytes) binary += String.fromCharCode(byte)
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
 function decodeCursor(value: string): MintQuoteCursor | null {
   try {
-    const parsed: unknown = JSON.parse(atob(value))
+    if (!/^[A-Za-z0-9_-]+$/.test(value)) return null
+    const binary = atob(value.replace(/-/g, '+').replace(/_/g, '/'))
+    const bytes = Uint8Array.from(binary, char => char.charCodeAt(0))
+    const parsed: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes))
     if (!Array.isArray(parsed) || parsed.length !== 3) return null
     const [createdAt, quoteId, mintUrl] = parsed
     if (!Number.isSafeInteger(createdAt) || typeof quoteId !== 'string' || typeof mintUrl !== 'string') return null

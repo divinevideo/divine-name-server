@@ -93,7 +93,7 @@ internalDeletion.post('/username/release/finalize', async (c) => {
     // The account is gone, so its Lightning address registration and the quotes
     // issued for it go too. A failure here returns 500 and the coordinator's
     // retry replays the finalized attempt back through this step.
-    await deleteLightningDataForPubkey(c.env.DB, result.attempt.pubkey)
+    await deleteLightningDataForPubkey(c.env.DB, result.attempt.pubkey.toLowerCase())
     await reconcileUsernameFastly(c.env, result.attempt.username_canonical)
     return c.json({ ok: true, attempt_id: result.attempt.attempt_id, state: 'finalized' })
   } catch (error) {
