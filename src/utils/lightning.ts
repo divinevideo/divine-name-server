@@ -299,6 +299,9 @@ export async function fetchMintQuoteState(mintUrl: string, quoteId: string): Pro
   const paid = typeof body.amount_paid === 'number' ? body.amount_paid : 0
   const issued = typeof body.amount_issued === 'number' ? body.amount_issued : 0
   if (paid > 0) return issued >= paid ? 'ISSUED' : 'PAID'
+  // Ecash issued with nothing paid contradicts itself. Unpaid quotes get
+  // deleted, so a contradictory answer must not be read as one.
+  if (issued > 0) return null
   if (body.state === 'UNPAID') return 'UNPAID'
   return null
 }

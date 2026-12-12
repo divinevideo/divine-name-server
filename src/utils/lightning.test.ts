@@ -320,6 +320,8 @@ describe('fetchMintQuoteState', () => {
     ['a paid amount that is a string', { state: 'UNPAID', amount_paid: '21' }],
     ['an issued amount that is a string', { state: 'UNPAID', amount_paid: 0, amount_issued: '0' }],
     ['a paid amount that is null', { state: 'UNPAID', amount_paid: null }],
+    ['an issued amount with no paid amount', { state: 'UNPAID', amount_issued: 21 }],
+    ['an issued amount with a paid amount of zero', { state: 'UNPAID', amount_paid: 0, amount_issued: 21 }],
   ])('returns null for %s rather than reading it as unpaid', async (_label, body) => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify(body))))
     expect(await fetchMintQuoteState(MINT, 'q1')).toBeNull()
