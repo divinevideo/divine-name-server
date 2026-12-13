@@ -261,13 +261,20 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       expect(await res.json()).toEqual({ status: 'ERROR', reason: expect.any(String) })
     })
 
-    it('returns an LNURL error for an unknown name and for a name that is not active', async () => {
-      seedUsername(sqlite, { name: 'heldname', pubkey: createTestSigner().pubkey, status: 'held' })
-      for (const name of ['nobody', 'heldname']) {
-        const res = await get(`https://divine.video/.well-known/lnurlp/${name}`)
-        expect(res.status).toBe(404)
-        expect((await res.json() as any).status).toBe('ERROR')
-      }
+    it('returns an LNURL error for an unknown name', async () => {
+      const res = await get('https://divine.video/.well-known/lnurlp/nobody')
+      expect(res.status).toBe(404)
+      expect((await res.json() as any).status).toBe('ERROR')
+    })
+
+    // Each owner has a wallet registered, so only the name's status can refuse it.
+    it.each(['held', 'revoked', 'pending-release'])('returns an LNURL error for a %s name', async (status) => {
+      const owner = createTestSigner()
+      seedUsername(sqlite, { name: 'inactivename', pubkey: owner.pubkey, status })
+      seedWallet(owner.pubkey)
+      const res = await get('https://divine.video/.well-known/lnurlp/inactivename')
+      expect(res.status).toBe(404)
+      expect((await res.json() as any).status).toBe('ERROR')
     })
   })
 
