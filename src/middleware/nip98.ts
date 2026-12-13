@@ -56,7 +56,8 @@ export async function verifyNip98Event(
   method: string,
   url: string,
   body?: string,
-  maxAgeSeconds: number = 60
+  maxAgeSeconds: number = 60,
+  options: { requirePayload?: boolean } = {}
 ): Promise<string> {
   const authHeader = headers.get('Authorization')
 
@@ -140,6 +141,11 @@ export async function verifyNip98Event(
     if (payloadTag[1] !== bodyHashHex) {
       throw new Nip98Error('Payload hash mismatch')
     }
+  } else if (options.requirePayload) {
+    // Without the tag the signature covers only the URL and method, so anyone
+    // who sees the header inside its validity window could resend it with a
+    // body of their choosing. Callers whose body decides what is written opt in.
+    throw new Nip98Error('Payload tag is required for this request')
   } else if (body && (method === 'POST' || method === 'PUT' || method === 'PATCH')) {
     // If there's a body for POST/PUT/PATCH but no payload tag, that's suspicious
     // but NIP-98 says payload tag is optional, so we'll allow it

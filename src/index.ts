@@ -5,6 +5,7 @@ import { Hono } from 'hono'
 import username from './routes/username'
 import nip05 from './routes/nip05'
 import webfinger from './routes/webfinger'
+import { lightningApi, lightningWellKnown } from './routes/lightning'
 import subdomain from './routes/subdomain'
 import admin from './routes/admin'
 // Auth routes are mounted inside admin.ts (same Hono app, exempt from auth middleware)
@@ -17,6 +18,7 @@ import { desiredUsernameSyncItem } from './utils/username-fastly-reconcile'
 import { getUsernameSyncStates, getUsernamesUpdatedSince, expireStaleReservations, expireHolds, getQueuedFastlySyncTasks, enqueueFastlySyncTask, clearFastlySyncTasks, markFastlySyncTaskFailures, getStaleReleaseAttempts, rollbackReleaseAttempt } from './db/queries'
 import { syncBatch, parseRelayHints, type UsernameKVData } from './utils/fastly-sync'
 import { pruneBlocklistData } from './db/block-verdicts'
+import { pruneLightningQuotes } from './utils/lightning-prune'
 
 type Bindings = {
   DB: D1Database
@@ -31,6 +33,10 @@ type Bindings = {
   KEYCAST_URL?: string
   KEYCAST_CLIENT_ID?: string
   AP_ACTOR_BASE_URL?: string
+  LIGHTNING_ALLOWED_MINTS?: string
+  LIGHTNING_ADDRESS_DOMAIN?: string
+  LIGHTNING_CALLBACK_BASE_URL?: string
+  LIGHTNING_MAX_SENDABLE_SATS?: string
 }
 
 const app = new Hono<{ Bindings: Bindings }>()
@@ -79,6 +85,10 @@ app.route('', nip05)
 
 // ActivityPub discovery: WebFinger + NodeInfo (read-only over usernames table)
 app.route('', webfinger)
+
+// Lightning addresses that pay into the recipient's own Cashu wallet
+app.route('/api/lightning', lightningApi)
+app.route('', lightningWellKnown)
 
 // Admin UI SPA fallback - serve index.html for non-API routes on admin subdomain
 app.get('*', async (c) => {
@@ -213,5 +223,16 @@ export default {
 
     console.log(`Cron Fastly reconciliation: ${recentlyChanged.length} recent changes, ${queuedTasks.length} queued, ${results.synced} synced, ${results.deleted} deleted, ${results.failed} failed`)
     await sweepFastlyNames(env)
+
+    // Last, and isolated: it waits on third-party mints, and a slow or failing
+    // mint must not hold up or break the username reconciliation above.
+    try {
+      const pruned = await pruneLightningQuotes(env, Math.floor(Date.now() / 1000))
+      if (pruned.collectedDeleted + pruned.unpaidDeleted + pruned.markedIssued > 0) {
+        console.log(`Cron Lightning quotes: ${pruned.unpaidDeleted} unpaid removed, ${pruned.markedIssued} marked issued, ${pruned.collectedDeleted} claimed removed, ${pruned.kept} kept`)
+      }
+    } catch (error) {
+      console.error('Cron Lightning quote cleanup failed:', error)
+    }
   }
 }
