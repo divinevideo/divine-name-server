@@ -23,6 +23,7 @@ import {
   prepareReleaseAttempt,
   rollbackReleaseAttempt,
 } from '../db/queries'
+import { removeLightningDataForDeletedAccount } from '../db/lightning'
 import { syncAndVerifyUsername, deleteUsernameFromFastly, parseRelayHints } from '../utils/fastly-sync'
 import { sendReservationConfirmationEmail } from '../utils/email'
 import {
@@ -886,6 +887,12 @@ username.post('/release', async (c) => {
     if (requested !== ownedCanonical && requested !== ownedName) {
       return c.json({ ok: false, error: 'You do not own that username' }, 403)
     }
+
+    // This burn is account deletion for clients still on it, so the account's
+    // Lightning address registration goes too, as at finalize; quotes it has
+    // not claimed are kept. It goes first: once the name is burned a retry ends
+    // at no_active_name above and never gets here.
+    await removeLightningDataForDeletedAccount(c.env.DB, pubkey)
 
     // Burn the caller's own row, scoped by pubkey (NOT the shared
     // revokeUsername, whose `OR name = ?` could collaterally burn a different

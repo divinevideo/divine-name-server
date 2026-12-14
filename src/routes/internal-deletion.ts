@@ -3,6 +3,7 @@
 
 import { Hono } from 'hono'
 import { type UsernameReleaseAttempt, finalizeReleaseAttempt, getReleaseAttemptById, rollbackReleaseAttempt } from '../db/queries'
+import { removeLightningDataForDeletedAccount } from '../db/lightning'
 import { requireServiceToken } from '../middleware/service-auth'
 import { reconcileUsernameFastly } from '../utils/username-fastly-reconcile'
 
@@ -89,6 +90,11 @@ internalDeletion.post('/username/release/finalize', async (c) => {
           : 'attempt_conflict'
       return c.json({ ok: false, error: 'Release attempt cannot be finalized', code }, 409)
     }
+    // The account is gone, so its Lightning address stops resolving. Quotes it
+    // has not claimed are kept: one may hold a payment its key can still collect.
+    // A failure here returns 500 and the coordinator's retry replays the
+    // finalized attempt back through this step.
+    await removeLightningDataForDeletedAccount(c.env.DB, result.attempt.pubkey)
     await reconcileUsernameFastly(c.env, result.attempt.username_canonical)
     return c.json({ ok: true, attempt_id: result.attempt.attempt_id, state: 'finalized' })
   } catch (error) {

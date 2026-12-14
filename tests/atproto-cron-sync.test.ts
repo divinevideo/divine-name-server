@@ -2,6 +2,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Username } from '../src/db/queries'
 import { sweepFastlyNames } from '../src/utils/fastly-sweep'
 vi.mock('../src/utils/fastly-sweep', () => ({ sweepFastlyNames: vi.fn() }))
+import { pruneLightningQuotes } from '../src/utils/lightning-prune'
+// These suites hand the cron a stub database; the Lightning cleanup has its own suite.
+vi.mock('../src/utils/lightning-prune', () => ({
+  pruneLightningQuotes: vi.fn().mockResolvedValue({ collectedDeleted: 0, unpaidDeleted: 0, markedIssued: 0, kept: 0 }),
+}))
 
 const { getUsernameSyncStates, getUsernamesUpdatedSince, expireStaleReservations, expireHolds, getStaleReleaseAttempts, rollbackReleaseAttempt, getQueuedFastlySyncTasks, enqueueFastlySyncTask, clearFastlySyncTasks, markFastlySyncTaskFailures, syncBatch, pruneBlocklistData } = vi.hoisted(() => ({
   getUsernameSyncStates: vi.fn(),
@@ -532,6 +537,28 @@ describe('ATProto cron sync payloads', () => {
     expect(sweepFastlyNames).toHaveBeenCalledTimes(1)
     expect(sweepFastlyNames).toHaveBeenCalledWith(env)
     expect(syncBatch.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(sweepFastlyNames).mock.invocationCallOrder[0])
+  })
+
+  it('runs the Lightning quote cleanup last, and its failure does not fail the invocation', async () => {
+    getUsernamesUpdatedSince.mockResolvedValue([])
+    vi.mocked(pruneLightningQuotes).mockClear()
+    vi.mocked(sweepFastlyNames).mockClear()
+    vi.mocked(pruneLightningQuotes).mockRejectedValueOnce(new Error('mint unreachable'))
+    const env = {
+      DB: {} as D1Database,
+      ASSETS: { fetch: async () => new Response('not found', { status: 404 }) },
+      FASTLY_API_TOKEN: 'fastly-token',
+      FASTLY_STORE_ID: 'store-id',
+    }
+
+    await expect(worker.scheduled(
+      {} as ScheduledEvent, env, { waitUntil: () => {}, passThroughOnException: () => {} } as ExecutionContext
+    )).resolves.toBeUndefined()
+
+    expect(pruneLightningQuotes).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(pruneLightningQuotes).mock.calls[0][0]).toBe(env)
+    expect(vi.mocked(sweepFastlyNames).mock.invocationCallOrder[0])
+      .toBeLessThan(vi.mocked(pruneLightningQuotes).mock.invocationCallOrder[0])
   })
 
   it('waits for the sweep to finish, so its failure fails the invocation', async () => {
