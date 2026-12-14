@@ -1466,6 +1466,7 @@ describe('GET /api/username/lookup/:name', () => {
     expect(res.headers.get('cache-control')).toBe('public, max-age=60')
     expect(res.headers.get('access-control-allow-origin')).toBe('*')
     expect(await res.json()).toEqual({
+      username_canonical: 'alice',
       pubkey: 'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890',
       relays: ['wss://relay.divine.video'],
       status: 'active',
@@ -1500,6 +1501,7 @@ describe('GET /api/username/lookup/:name', () => {
     const res = await app.fetch(new Request('http://localhost/api/username/lookup/sample.creator'), { DB: db })
     expect(res.status).toBe(200)
     const body = await res.json() as any
+    expect(body.username_canonical).toBe('samplecreator')
     expect(body.pubkey).toBe(fixturePubkey)
     expect(body.relays).toEqual([])
     expect(body.atproto_did).toBeNull()
@@ -1624,7 +1626,25 @@ describe('GET /api/username/lookup/:name', () => {
     }])
     const res = await app.request(`/api/username/lookup/${encodeURIComponent('Café')}`, {}, { DB: db })
     expect(res.status).toBe(200)
-    expect(await res.json()).toMatchObject({ pubkey: fixturePubkey })
+    expect(await res.json()).toMatchObject({ username_canonical: 'xn--caf-dma', pubkey: fixturePubkey })
+  })
+
+  it('returns the stored handle when IDNA folds the requested spelling', async () => {
+    const app = createLookupApp()
+    const db = createMockDB([{ name: 'Alice', username_canonical: 'alice', pubkey: fixturePubkey, status: 'active' }])
+    for (const name of ['ａlice', 'al\u00adice', 'al\u200bice']) {
+      const res = await app.request(`/api/username/lookup/${encodeURIComponent(name)}`, {}, { DB: db })
+      expect(res.status).toBe(200)
+      expect(await res.json()).toMatchObject({ username_canonical: 'alice', pubkey: fixturePubkey })
+    }
+  })
+
+  it('uses the stored name for a legacy row without a canonical column value', async () => {
+    const app = createLookupApp()
+    const db = createMockDB([{ name: 'legacy_user', username_canonical: null, pubkey: fixturePubkey, status: 'active' }])
+    const alias = await app.request('/api/username/lookup/legacy._user', {}, { DB: db })
+    expect(alias.status).toBe(200)
+    expect(await alias.json()).toMatchObject({ username_canonical: 'legacy_user', pubkey: fixturePubkey })
   })
 
   // A canonical lookup misses a stored name it does not cover, such as a Unicode
@@ -1674,6 +1694,7 @@ describe('GET /api/username/lookup/:name', () => {
     const res = await app.fetch(new Request('http://localhost/api/username/lookup/legacy_user'), { DB: db })
     expect(res.status).toBe(200)
     expect(await res.json()).toEqual({
+      username_canonical: 'legacy_user',
       pubkey: fixturePubkey,
       relays: [],
       status: 'active',
