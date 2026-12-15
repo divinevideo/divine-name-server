@@ -50,6 +50,11 @@ ACCESS_AUD = "2d9f10ee33db581d94ddeb903bb588c4484414f90632c7c7469e4ac30e8c09ce"
 # banned, or age-review-closed accounts. Set the bearer token with
 # `npx wrangler secret put ACCOUNT_STATUS_BATCH_TOKEN` (never check it in here).
 ACCOUNT_STATUS_BATCH_URL = "https://relay.divine.video/api/admin/users/status"
+# Comma-separated Cashu mint allowlist for Lightning addresses (case-sensitive path).
+# Requires D1 migration 0019_add_lightning_address.sql applied on divine-name-server-db.
+# If a secret of the same name exists, it shadows this var (delete with:
+# npx wrangler secret delete LIGHTNING_ALLOWED_MINTS). Set empty ("") to disable.
+LIGHTNING_ALLOWED_MINTS = "https://mint.minibits.cash/Bitcoin"
 # ALLOWED_MINTS = "https://8333.space:3338,https://mint.minibits.cash/Bitcoin"
 # NAME_PRICE_SATS = "1000"
 # INVITE_FAUCET_URL = "https://faucet.divine.video"
@@ -66,7 +71,7 @@ binding = "DB"
 database_name = "divine-name-server-db"
 database_id = "e7e081c4-830d-449c-9de5-d93eaacefb34"
 
-# Lightning addresses (off until LIGHTNING_ALLOWED_MINTS and ACCOUNT_STATUS_BATCH_TOKEN are set; see README).
+# Lightning addresses (on when LIGHTNING_ALLOWED_MINTS in [vars] is non-empty and the ACCOUNT_STATUS_BATCH_TOKEN secret is set; see README).
 # Per-client limits on the invoice callback, which is unauthenticated and makes
 # one request to a mint per call. Counted per Cloudflare location, so they are
 # approximate. namespace_id values only need to be unique within the account.
