@@ -52,8 +52,10 @@ ACCESS_AUD = "2d9f10ee33db581d94ddeb903bb588c4484414f90632c7c7469e4ac30e8c09ce"
 ACCOUNT_STATUS_BATCH_URL = "https://relay.divine.video/api/admin/users/status"
 # Comma-separated Cashu mint allowlist for Lightning addresses (case-sensitive path).
 # Requires D1 migration 0019_add_lightning_address.sql applied on divine-name-server-db.
-# If a secret of the same name exists, it shadows this var (delete with:
-# npx wrangler secret delete LIGHTNING_ALLOWED_MINTS). Set empty ("") to disable.
+# A secret cannot override it: deploying this var replaces and deletes a secret
+# of the same name, and `wrangler secret put` fails while the var exists.
+# Set empty ("") to disable; the config test in src/utils/lightning.test.ts
+# checks this value, so change it in the same commit.
 LIGHTNING_ALLOWED_MINTS = "https://mint.minibits.cash/Bitcoin"
 # ALLOWED_MINTS = "https://8333.space:3338,https://mint.minibits.cash/Bitcoin"
 # NAME_PRICE_SATS = "1000"

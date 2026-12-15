@@ -134,7 +134,7 @@ Bindings and variables live in `wrangler.toml`.
 | `NAME_PRICE_JSON` | var | Overrides the tiered reservation pricing (JSON of length tier → sats) |
 | `INVITE_FAUCET_URL` | var | Base URL of the invite-code faucet |
 | `AP_ACTOR_BASE_URL` | var | Base URL for ActivityPub actor links in WebFinger responses |
-| `LIGHTNING_ALLOWED_MINTS` | var | Comma-separated Cashu mints that Lightning addresses may use. Checked in under `[vars]` in `wrangler.toml` with default `https://mint.minibits.cash/Bitcoin`. Unset or empty turns Lightning addresses off; an entry that is not a plain `https://` mint URL also turns them off. A secret of the same name (`wrangler secret put`) shadows `[vars]` |
+| `LIGHTNING_ALLOWED_MINTS` | var | Comma-separated Cashu mints that Lightning addresses may use. Checked in under `[vars]` in `wrangler.toml` with default `https://mint.minibits.cash/Bitcoin`. Unset or empty turns Lightning addresses off; an entry that is not a plain `https://` mint URL also turns them off. A secret cannot override it: deploying the var replaces and deletes a secret of the same name, and `wrangler secret put` fails while the var exists |
 | `LIGHTNING_ADDRESS_DOMAIN` | var | Domain after the `@` in a Lightning address (default `divine.video`) |
 | `LIGHTNING_CALLBACK_BASE_URL` | var | Origin that reaches this Worker's `/api` routes, used in the invoice callback URL. Defaults to the origin the lookup request arrived on. That default is right as long as whatever forwards the lookup here sends this Worker's own host name, as the edge router's forward does; set it explicitly otherwise |
 | `LIGHTNING_CALLBACK_IP_LIMITER`, `LIGHTNING_CALLBACK_RECIPIENT_LIMITER` | rate limit bindings | Per-client limits on the invoice callback, defined in `wrangler.toml`: 30 invoices a minute per client address, and 5 a minute per client address for one recipient. Optional in code; without them only the per-recipient limits apply |
@@ -363,12 +363,12 @@ Turning it on, in this order:
 
 1. Apply migration `0019` to production (`npx wrangler d1 migrations apply divine-name-server-db --remote`). Do this before deploying a build with `LIGHTNING_ALLOWED_MINTS` set; the migration only adds two empty tables.
 2. Set the account-status token: `npx wrangler secret put ACCOUNT_STATUS_BATCH_TOKEN` (matching Funnelcake's read-only `ACCOUNT_STATUS_BATCH_TOKEN`). `ACCOUNT_STATUS_BATCH_URL` is checked in under `[vars]` in `wrangler.toml`.
-3. Deploy the Worker (`wrangler.toml` sets `LIGHTNING_ALLOWED_MINTS = "https://mint.minibits.cash/Bitcoin"` under `[vars]`; if an older secret override exists and should not shadow `[vars]`, run `npx wrangler secret delete LIGHTNING_ALLOWED_MINTS`).
+3. Deploy the Worker. `wrangler.toml` sets `LIGHTNING_ALLOWED_MINTS = "https://mint.minibits.cash/Bitcoin"` under `[vars]`, and the deploy replaces and deletes any secret of the same name.
 4. Have the edge forward `divine.video/.well-known/lnurlp/*` to this Worker.
 
 Until `ACCOUNT_STATUS_BATCH_TOKEN` is set, lookups answer 404 and registration answers 503, whatever the allowlist says.
 
-To turn it off again, set `LIGHTNING_ALLOWED_MINTS = ""` (or remove it from `[vars]` and redeploy, or shadow it with an empty secret). Deleting the `ACCOUNT_STATUS_BATCH_TOKEN` secret also turns it off, with no deploy. Quotes already issued stay listed for their owners.
+To turn it off again, set `LIGHTNING_ALLOWED_MINTS = ""` in `wrangler.toml`, or remove it from `[vars]`, and deploy. A `LIGHTNING_ALLOWED_MINTS` secret cannot turn it off, because a secret cannot share the var's name; deleting the `ACCOUNT_STATUS_BATCH_TOKEN` secret does, with no deploy. The config test in `src/utils/lightning.test.ts` checks the default value, so change it in the same commit. Quotes already issued stay listed for their owners.
 
 ### Admin API (`/api/admin`)
 
