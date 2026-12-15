@@ -224,7 +224,7 @@ username.get('/lookup/:name', async (c) => {
 
     return c.json(
       {
-        // Match WebFinger even when an alias selected this row.
+        // The matched row's handle, as webfinger.ts builds it, not the requested spelling.
         username_canonical: existing.username_canonical || existing.name,
         pubkey: existing.pubkey.toLowerCase(),
         relays: parseRelayHints(existing.relays),
