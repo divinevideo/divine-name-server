@@ -1655,7 +1655,8 @@ describe('GET /api/username/lookup/:name', () => {
 
     const res = await app.request(`/api/username/lookup/${encodeURIComponent('crème')}`, {}, { DB: db })
     expect(res.status).toBe(200)
-    expect(await res.json()).toMatchObject({ pubkey: fixturePubkey })
+    // The stored handle, as WebFinger reports it, not the requested name's punycode.
+    expect(await res.json()).toMatchObject({ username_canonical: 'crème', pubkey: fixturePubkey })
   })
 
   // The canonical form is tried first, and a non-active canonical match ends the
