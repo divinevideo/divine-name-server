@@ -13,8 +13,8 @@ routes = [
 # Fastly KV sync (for divine-router edge)
 # Set via wrangler secret put FASTLY_API_TOKEN
 # FASTLY_STORE_ID is a resource identifier checked in as a [vars] entry below.
-# A secret cannot share its name: deploying this var replaces and deletes a
-# secret of the same name, and `wrangler secret put` fails while the var exists.
+# A secret cannot share this var's name: deploying the var replaces and deletes
+# a secret of the same name, and `wrangler secret put` fails while the var exists.
 
 # Payment/invite gate for public name reservations
 # ALLOWED_MINTS: comma-separated list of trusted Cashu mint URLs (e.g. "https://mint.example.com")
