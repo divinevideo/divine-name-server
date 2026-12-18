@@ -40,8 +40,9 @@ export async function getLightningWallet(db: D1Database, pubkey: string): Promis
  *
  * Returns null if the account is marked or the username was released, revoked,
  * or reassigned concurrently (for example while an upstream account-status check
- * was in flight), so a late write cannot recreate the registration. It does not cover a write that lands between the legacy
- * `POST /api/username/release` removing Lightning data and burning the name.
+ * was in flight), so a late write cannot recreate the registration. It does not
+ * cover a write that lands between the legacy `POST /api/username/release`
+ * removing Lightning data and burning the name.
  */
 export async function upsertLightningWalletForActiveUsername(
   db: D1Database,
