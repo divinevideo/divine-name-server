@@ -14,7 +14,7 @@ import {
   insertMintQuoteForActiveRegistration,
   listMintQuotes,
   markMintQuotesCollected,
-  upsertLightningWallet,
+  upsertLightningWalletForActiveUsername,
   type LightningMintQuote,
   type LightningWallet,
   type MintQuoteCursor,
@@ -324,7 +324,7 @@ lightningWellKnown.get('/.well-known/lnurlp/:name', async (c) => {
     }, 200, { ...PUBLIC_HEADERS, 'Cache-Control': 'no-store' })
   } catch (error) {
     console.error('Lightning address lookup error:', error)
-    return c.json({ status: 'ERROR', reason: 'Internal server error' }, 500, PUBLIC_HEADERS)
+    return c.json({ status: 'ERROR', reason: 'Internal server error' }, 500, { ...PUBLIC_HEADERS, 'Cache-Control': 'no-store' })
   }
 })
 
@@ -396,6 +396,14 @@ lightningApi.get('/callback/:name', async (c) => {
       return lnurlError(c, 502, 'Could not create an invoice right now. Try again shortly.')
     }
 
+    // Recheck enforcement eligibility after the mint answers so a restriction
+    // taking effect while the mint was responding fails closed before storing
+    // or returning the invoice.
+    const postMintStatus = await checkAccountEnforcementStatus(statusConfig, recipient.pubkey)
+    if (postMintStatus !== 'active') {
+      return lnurlError(c, 404, 'This address cannot receive payments.')
+    }
+
     // Record before returning: an invoice the payer can pay but nobody can
     // find again would strand the payment at the mint.
     try {
@@ -418,7 +426,7 @@ lightningApi.get('/callback/:name', async (c) => {
     return c.json({ pr: quote.invoice, routes: [] }, 200, { ...PUBLIC_HEADERS, 'Cache-Control': 'no-store' })
   } catch (error) {
     console.error('Lightning callback error:', error)
-    return c.json({ status: 'ERROR', reason: 'Internal server error' }, 500, PUBLIC_HEADERS)
+    return c.json({ status: 'ERROR', reason: 'Internal server error' }, 500, { ...PUBLIC_HEADERS, 'Cache-Control': 'no-store' })
   }
 })
 
@@ -479,7 +487,14 @@ lightningApi.put('/wallet', async (c) => {
       }, 503)
     }
 
-    const wallet = await upsertLightningWallet(c.env.DB, { pubkey, mintUrl, walletPubkey }, Math.floor(Date.now() / 1000))
+    const wallet = await upsertLightningWalletForActiveUsername(
+      c.env.DB,
+      { pubkey, usernameId: username.id, mintUrl, walletPubkey },
+      Math.floor(Date.now() / 1000)
+    )
+    if (!wallet) {
+      return c.json({ ok: false, error: 'Claim a username before registering a wallet', code: 'no_active_username' }, 409)
+    }
     return c.json({
       ok: true,
       wallet: walletResponse(wallet),

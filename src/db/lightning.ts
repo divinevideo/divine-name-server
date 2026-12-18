@@ -33,23 +33,35 @@ export async function getLightningWallet(db: D1Database, pubkey: string): Promis
   return db.prepare('SELECT * FROM lightning_wallets WHERE pubkey = ?').bind(pubkey).first<LightningWallet>()
 }
 
-/** Create or replace an account's registration, keeping its original `created_at`. */
-export async function upsertLightningWallet(
+/**
+ * Create or replace an account's registration, keeping its original `created_at`,
+ * only while the referenced username row is still active for this pubkey.
+ *
+ * Returns null if the username was released, revoked, or reassigned concurrently
+ * (for example while an upstream account-status check was in flight), so deletion
+ * cleanup cannot be undone by a racing write.
+ */
+export async function upsertLightningWalletForActiveUsername(
   db: D1Database,
-  wallet: { pubkey: string; mintUrl: string; walletPubkey: string },
+  wallet: { pubkey: string; usernameId: number; mintUrl: string; walletPubkey: string },
   now: number
-): Promise<LightningWallet> {
+): Promise<LightningWallet | null> {
   const row = await db.prepare(
     `INSERT INTO lightning_wallets (pubkey, mint_url, wallet_pubkey, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?)
+     SELECT ?, ?, ?, ?, ?
+     WHERE EXISTS (
+       SELECT 1 FROM usernames WHERE id = ? AND status = 'active' AND LOWER(pubkey) = ?
+     )
      ON CONFLICT(pubkey) DO UPDATE SET
        mint_url = excluded.mint_url,
        wallet_pubkey = excluded.wallet_pubkey,
        updated_at = excluded.updated_at
      RETURNING *`
-  ).bind(wallet.pubkey, wallet.mintUrl, wallet.walletPubkey, now, now).first<LightningWallet>()
-  if (!row) throw new Error('Lightning wallet upsert returned no row')
-  return row
+  ).bind(
+    wallet.pubkey, wallet.mintUrl, wallet.walletPubkey, now, now,
+    wallet.usernameId, wallet.pubkey
+  ).first<LightningWallet>()
+  return row ?? null
 }
 
 /** Remove the registration only. Quotes already issued stay, so paid ones can still be claimed. */

@@ -79,7 +79,7 @@ export function parseAccountStatusConfig(
   if (rawUrl) {
     normalizedUrl = normalizeAccountStatusUrl(rawUrl)
     if (!normalizedUrl) {
-      throw new AccountStatusConfigError(`Invalid ACCOUNT_STATUS_BATCH_URL: ${rawUrl}`)
+      throw new AccountStatusConfigError('Invalid ACCOUNT_STATUS_BATCH_URL')
     }
   }
 
@@ -128,7 +128,8 @@ export async function checkAccountEnforcementStatus(
       signal: AbortSignal.timeout(ACCOUNT_STATUS_TIMEOUT_MS),
     })
   } catch (error) {
-    console.error('Account enforcement status request failed:', error instanceof Error ? error.message : String(error))
+    const category = error instanceof Error && error.name ? error.name : 'UnknownError'
+    console.error(`Account enforcement status request failed (${category})`)
     return 'unavailable'
   }
 

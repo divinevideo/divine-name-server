@@ -874,6 +874,75 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
     })
 
     it.each([
+      ['becomes banned while the mint is answering', () => accountStatusAnswers('banned')],
+      ['becomes suspended while the mint is answering', () => accountStatusAnswers('suspended')],
+      ['cannot be re-verified after the mint answers', () => {
+        accountStatusHandler = () => new Response('down', { status: 503 })
+      }],
+    ])('does not store or return an invoice if the account %s', async (_label, flipStatus) => {
+      seedWallet(alice.pubkey)
+      mintHandler = () => {
+        flipStatus()
+        return Response.json(goodQuote())
+      }
+
+      const res = await get(`${API}/callback/alice?amount=21000`)
+
+      expect(res.status).toBe(404)
+      expect(res.headers.get('Cache-Control')).toBe('no-store')
+      const body = await res.json() as any
+      expect(body).toEqual({ status: 'ERROR', reason: expect.any(String) })
+      expect(body.pr).toBeUndefined()
+      expect(statusCalls()).toHaveLength(2)
+      expect(mintCalls()).toHaveLength(1)
+      expect(quoteRows()).toEqual([])
+    })
+
+    it('does not log credentials when ACCOUNT_STATUS_BATCH_URL is malformed', async () => {
+      seedWallet(alice.pubkey)
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+      try {
+        const res = await get('https://divine.video/.well-known/lnurlp/alice', {
+          ACCOUNT_STATUS_BATCH_URL: 'https://user:secret-cred@relay.divine.video/api/admin/users/status',
+        })
+        expect(res.status).toBe(404)
+        expect(errorSpy).toHaveBeenCalledWith('Account status config error:', 'Invalid ACCOUNT_STATUS_BATCH_URL')
+        expect(errorSpy.mock.calls.flat().join(' ')).not.toContain('secret-cred')
+      } finally {
+        errorSpy.mockRestore()
+      }
+    })
+
+    it.each([
+      ['released and deleted during the status lookup', true, () => {
+        sqlite.prepare("UPDATE usernames SET status = 'held', pubkey = NULL WHERE username_canonical = 'alice'").run()
+        sqlite.prepare('DELETE FROM lightning_wallets WHERE pubkey = ?').run(alice.pubkey)
+      }, undefined],
+      ['released during initial registration status lookup', false, () => {
+        sqlite.prepare("UPDATE usernames SET status = 'pending-release' WHERE username_canonical = 'alice'").run()
+      }, undefined],
+      ['reassigned to another pubkey during the status lookup', true, () => {
+        sqlite.prepare(`UPDATE usernames SET pubkey = '${'b'.repeat(64)}' WHERE username_canonical = 'alice'`).run()
+      }, WALLET_KEY],
+    ])('refuses PUT /api/lightning/wallet with 409 no_active_username if the username is %s', async (_label, hadWallet, mutateDuringLookup, expectedKey) => {
+      if (hadWallet) seedWallet(alice.pubkey, WALLET_KEY)
+      accountStatusHandler = (pubkeys) => {
+        mutateDuringLookup()
+        return new Response(
+          JSON.stringify({ statuses: Object.fromEntries(pubkeys.map(p => [p, 'active'])) }),
+          { status: 200 }
+        )
+      }
+
+      const res = await signed(alice, 'PUT', `${API}/wallet`, { mint_url: MINT, wallet_pubkey: OTHER_WALLET_KEY })
+
+      expect(res.status).toBe(409)
+      expect(await res.json()).toMatchObject({ ok: false, code: 'no_active_username' })
+      const row = sqlite.prepare('SELECT wallet_pubkey FROM lightning_wallets WHERE pubkey = ?').get(alice.pubkey) as any
+      expect(row?.wallet_pubkey).toBe(expectedKey)
+    })
+
+    it.each([
       ['Funnelcake returns 500', () => new Response('boom', { status: 500 })],
       ['Funnelcake is unreachable', () => Promise.reject(new Error('network error'))],
       ['Funnelcake omits the pubkey', () => new Response(JSON.stringify({ statuses: {} }), { status: 200 })],

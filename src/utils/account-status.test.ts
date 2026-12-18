@@ -51,11 +51,24 @@ describe('account enforcement status config', () => {
     })
   })
 
-  it('throws AccountStatusConfigError when URL is malformed', () => {
-    expect(() => parseAccountStatusConfig('http://relay.divine.video/api/admin/users/status', STATUS_TOKEN))
-      .toThrow(AccountStatusConfigError)
-    expect(() => parseAccountStatusConfig('http://relay.divine.video/api/admin/users/status', undefined))
-      .toThrow(AccountStatusConfigError)
+  it('throws AccountStatusConfigError with a fixed message when URL is malformed or contains credentials', () => {
+    const credentialedUrl = 'https://ops:super-secret-password@relay.divine.video/api/admin/users/status'
+    for (const [url, token] of [
+      ['http://relay.divine.video/api/admin/users/status', STATUS_TOKEN],
+      ['http://relay.divine.video/api/admin/users/status', undefined],
+      [credentialedUrl, STATUS_TOKEN],
+    ] as const) {
+      let caught: unknown
+      try {
+        parseAccountStatusConfig(url, token)
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(AccountStatusConfigError)
+      expect((caught as Error).message).toBe('Invalid ACCOUNT_STATUS_BATCH_URL')
+      expect((caught as Error).message).not.toContain('super-secret-password')
+      expect((caught as Error).message).not.toContain(url)
+    }
   })
 
   it('throws AccountStatusConfigError when token is set without URL', () => {
@@ -155,10 +168,15 @@ describe('checkAccountEnforcementStatus', () => {
     expect(await checkAccountEnforcementStatus(config, PUBKEY)).toBe('unavailable')
   })
 
-  it('fails closed on transport errors without logging the bearer token', async () => {
-    fetchMock.mockRejectedValueOnce(new Error('network timeout'))
+  it('fails closed on transport errors and logs only a fixed error category', async () => {
+    const err = new Error('sensitive-upstream-detail-https://user:pass@host')
+    err.name = 'TimeoutError'
+    fetchMock.mockRejectedValueOnce(err)
     expect(await checkAccountEnforcementStatus(config, PUBKEY)).toBe('unavailable')
+    expect(errorSpy).toHaveBeenCalledWith('Account enforcement status request failed (TimeoutError)')
     const logged = errorSpy.mock.calls.flat().join(' ')
     expect(logged).not.toContain(STATUS_TOKEN)
+    expect(logged).not.toContain('sensitive-upstream-detail')
+    expect(logged).not.toContain('user:pass')
   })
 })
