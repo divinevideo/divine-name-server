@@ -27,6 +27,16 @@ describe('account enforcement status config', () => {
     ['empty string', ''],
     ['non-string', 42],
     ['plain http', 'http://relay.divine.video/api/admin/users/status'],
+    ['missing double slash', 'https:relay.divine.video/api/admin/users/status'],
+    ['extra leading slash', 'https:///relay.divine.video/api/admin/users/status'],
+    ['backslash in URL', 'https://relay.divine.video\\api/admin/users/status'],
+    ['backslash in path', 'https://relay.divine.video/api\\admin/users/status'],
+    ['embedded tab', 'https://relay.divine.video/api/\tadmin/users/status'],
+    ['embedded newline', 'https://relay.divine.video/api/\nadmin/users/status'],
+    ['embedded space', 'https://relay.divine.video/api/ admin/users/status'],
+    ['dot-segment path', 'https://relay.divine.video/api/admin/../users/status'],
+    ['trailing dot segment', 'https://relay.divine.video/api/admin/users/status/.'],
+    ['empty userinfo marker', 'https://@relay.divine.video/api/admin/users/status'],
     ['credentials in URL', 'https://user:pass@relay.divine.video/api/admin/users/status'],
     ['query string', 'https://relay.divine.video/api/admin/users/status?foo=1'],
     ['empty query marker', 'https://relay.divine.video/api/admin/users/status?'],
@@ -168,15 +178,23 @@ describe('checkAccountEnforcementStatus', () => {
     expect(await checkAccountEnforcementStatus(config, PUBKEY)).toBe('unavailable')
   })
 
-  it('fails closed on transport errors and logs only a fixed error category', async () => {
-    const err = new Error('sensitive-upstream-detail-https://user:pass@host')
-    err.name = 'TimeoutError'
-    fetchMock.mockRejectedValueOnce(err)
+  it('fails closed on transport errors and logs only fixed error categories', async () => {
+    const timeoutErr = new Error('sensitive-upstream-detail-https://user:pass@host')
+    timeoutErr.name = 'TimeoutError'
+    fetchMock.mockRejectedValueOnce(timeoutErr)
     expect(await checkAccountEnforcementStatus(config, PUBKEY)).toBe('unavailable')
     expect(errorSpy).toHaveBeenCalledWith('Account enforcement status request failed (TimeoutError)')
+
+    errorSpy.mockClear()
+    const customErr = new Error('another-secret-detail')
+    customErr.name = 'CustomSecretErrorName'
+    fetchMock.mockRejectedValueOnce(customErr)
+    expect(await checkAccountEnforcementStatus(config, PUBKEY)).toBe('unavailable')
+    expect(errorSpy).toHaveBeenCalledWith('Account enforcement status request failed (TransportError)')
+
     const logged = errorSpy.mock.calls.flat().join(' ')
     expect(logged).not.toContain(STATUS_TOKEN)
-    expect(logged).not.toContain('sensitive-upstream-detail')
-    expect(logged).not.toContain('user:pass')
+    expect(logged).not.toContain('CustomSecretErrorName')
+    expect(logged).not.toContain('another-secret-detail')
   })
 })

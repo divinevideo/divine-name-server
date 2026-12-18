@@ -28,21 +28,33 @@ export type AccountEnforcementStatus = 'active' | 'suspended' | 'banned' | 'unav
 const ACCOUNT_STATUS_TIMEOUT_MS = 4000
 
 const HEX_PUBKEY_PATTERN = /^[0-9a-f]{64}$/
-const PRINTABLE_TOKEN_PATTERN = /^[\x21-\x7e]+$/
+const PRINTABLE_ASCII_PATTERN = /^[\x21-\x7e]+$/
+const PLAIN_HTTPS_URL_PATTERN = /^https:\/\/[^\\/?#@]+(?:\/[^\\?#]*)?$/i
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+function transportErrorCategory(error: unknown): 'TimeoutError' | 'AbortError' | 'TypeError' | 'TransportError' {
+  if (error instanceof Error) {
+    if (error.name === 'TimeoutError') return 'TimeoutError'
+    if (error.name === 'AbortError') return 'AbortError'
+    if (error.name === 'TypeError') return 'TypeError'
+  }
+  return 'TransportError'
+}
+
 /**
  * Canonical form of the Funnelcake batch account-status endpoint URL, or null
- * when invalid. Only plain `https://` URLs without credentials, query strings,
- * or fragments are accepted.
+ * when invalid. Only plain `https://` URLs without credentials, backslashes,
+ * control characters, dot-segment path rewrites, query strings, or fragments
+ * are accepted.
  */
 export function normalizeAccountStatusUrl(input: unknown): string | null {
   if (typeof input !== 'string') return null
   const trimmed = input.trim()
   if (!trimmed) return null
+  if (!PRINTABLE_ASCII_PATTERN.test(trimmed) || !PLAIN_HTTPS_URL_PATTERN.test(trimmed)) return null
 
   let url: URL
   try {
@@ -53,8 +65,10 @@ export function normalizeAccountStatusUrl(input: unknown): string | null {
 
   if (url.protocol !== 'https:') return null
   if (url.username || url.password) return null
-  if (url.search || trimmed.includes('?')) return null
-  if (url.hash || trimmed.includes('#')) return null
+  if (url.search || url.hash) return null
+
+  const pathStart = trimmed.indexOf('/', 'https://'.length)
+  if (pathStart !== -1 && url.pathname !== trimmed.slice(pathStart)) return null
 
   const path = url.pathname.replace(/\/+$/, '') || '/'
   return `https://${url.host}${path}`
@@ -85,7 +99,7 @@ export function parseAccountStatusConfig(
 
   if (!rawToken) return null
 
-  if (!PRINTABLE_TOKEN_PATTERN.test(rawToken)) {
+  if (!PRINTABLE_ASCII_PATTERN.test(rawToken)) {
     throw new AccountStatusConfigError('Invalid ACCOUNT_STATUS_BATCH_TOKEN')
   }
 
@@ -128,8 +142,7 @@ export async function checkAccountEnforcementStatus(
       signal: AbortSignal.timeout(ACCOUNT_STATUS_TIMEOUT_MS),
     })
   } catch (error) {
-    const category = error instanceof Error && error.name ? error.name : 'UnknownError'
-    console.error(`Account enforcement status request failed (${category})`)
+    console.error(`Account enforcement status request failed (${transportErrorCategory(error)})`)
     return 'unavailable'
   }
 
