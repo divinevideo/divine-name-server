@@ -20,6 +20,7 @@ vi.mock('../utils/fastly-sync', () => ({
 const MINT = 'https://mint.example.com'
 const ACCOUNT_STATUS_URL = 'https://relay.divine.video/api/admin/users/status'
 const ACCOUNT_STATUS_TOKEN = 'test-account-status-token'
+const TOKEN_UNSET_LOG = 'Lightning addresses are off: ACCOUNT_STATUS_BATCH_TOKEN is unset or blank'
 // x coordinates of the generator point and of 2G: two distinct valid x-only keys.
 const WALLET_KEY = '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798'
 const OTHER_WALLET_KEY = 'c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5'
@@ -907,6 +908,49 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
         expect(res.status).toBe(404)
         expect(errorSpy).toHaveBeenCalledWith('Account status config error:', 'Invalid ACCOUNT_STATUS_BATCH_URL')
         expect(errorSpy.mock.calls.flat().join(' ')).not.toContain('secret-cred')
+        // A malformed setting is logged as itself, not as a missing token.
+        expect(errorSpy.mock.calls.filter(call => call[0] === TOKEN_UNSET_LOG)).toEqual([])
+      } finally {
+        errorSpy.mockRestore()
+      }
+    })
+
+    it.each([
+      ['unset', undefined],
+      ['blank', '   '],
+    ])('logs why receiving is off when the mint allowlist is set but ACCOUNT_STATUS_BATCH_TOKEN is %s', async (_label, token) => {
+      seedWallet(alice.pubkey)
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+      try {
+        const noToken = { ACCOUNT_STATUS_BATCH_TOKEN: token }
+        expect((await get('https://divine.video/.well-known/lnurlp/alice', noToken)).status).toBe(404)
+        expect((await get(`${API}/callback/alice?amount=21000`, noToken)).status).toBe(404)
+        const put = await signed(alice, 'PUT', `${API}/wallet`, { mint_url: MINT, wallet_pubkey: WALLET_KEY }, { e: noToken })
+        expect(put.status).toBe(503)
+        const wallet = await signed(alice, 'GET', `${API}/wallet`, undefined, { e: noToken })
+        expect((await wallet.json() as any).lightning_address).toBeNull()
+
+        const logged = errorSpy.mock.calls.filter(call => call[0] === TOKEN_UNSET_LOG)
+        expect(logged).toHaveLength(4)
+      } finally {
+        errorSpy.mockRestore()
+      }
+    })
+
+    it('does not log a missing ACCOUNT_STATUS_BATCH_TOKEN when the token is set or the mint allowlist is unset', async () => {
+      seedWallet(alice.pubkey)
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+      try {
+        expect((await get('https://divine.video/.well-known/lnurlp/alice')).status).toBe(200)
+        const put = await signed(alice, 'PUT', `${API}/wallet`, { mint_url: MINT, wallet_pubkey: WALLET_KEY })
+        expect(put.status).toBe(200)
+        const wallet = await signed(alice, 'GET', `${API}/wallet`)
+        expect((await wallet.json() as any).lightning_address).toBe('alice@divine.video')
+
+        const off = { LIGHTNING_ALLOWED_MINTS: '', ACCOUNT_STATUS_BATCH_TOKEN: undefined }
+        expect((await get('https://divine.video/.well-known/lnurlp/alice', off)).status).toBe(404)
+        expect((await get(`${API}/callback/alice?amount=21000`, off)).status).toBe(404)
+        expect(errorSpy.mock.calls.filter(call => call[0] === TOKEN_UNSET_LOG)).toEqual([])
       } finally {
         errorSpy.mockRestore()
       }

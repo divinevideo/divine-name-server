@@ -103,9 +103,13 @@ function allowedMints(c: Ctx): string[] {
 }
 
 /** Account enforcement status config, or null when unset or unusable. */
-function accountStatusConfig(c: Ctx): AccountStatusConfig | null {
+function accountStatusConfig(c: Ctx, mints: string[]): AccountStatusConfig | null {
   try {
-    return parseAccountStatusConfig(c.env.ACCOUNT_STATUS_BATCH_URL, c.env.ACCOUNT_STATUS_BATCH_TOKEN)
+    const config = parseAccountStatusConfig(c.env.ACCOUNT_STATUS_BATCH_URL, c.env.ACCOUNT_STATUS_BATCH_TOKEN)
+    // The URL is checked in, so once the allowlist is set the token is the only
+    // switch still keeping receiving off. Say so instead of answering 404 silently.
+    if (!config && mints.length > 0) console.error('Lightning addresses are off: ACCOUNT_STATUS_BATCH_TOKEN is unset or blank')
+    return config
   } catch (error) {
     // Fail closed: a bad status-endpoint configuration disables receiving rather than skipping enforcement.
     if (error instanceof AccountStatusConfigError) console.error('Account status config error:', error.message)
@@ -197,7 +201,7 @@ async function lightningAddressFor(
   const mints = options.mints ?? allowedMints(c)
   if (!mints.includes(wallet.mint_url)) return null
 
-  const statusConfig = options.statusConfig !== undefined ? options.statusConfig : accountStatusConfig(c)
+  const statusConfig = options.statusConfig !== undefined ? options.statusConfig : accountStatusConfig(c, mints)
   if (!statusConfig) return null
 
   const username = await getUsernameByPubkey(c.env.DB, pubkey)
@@ -309,7 +313,8 @@ export const lightningWellKnown = new Hono<{ Bindings: LightningBindings }>()
 
 lightningWellKnown.get('/.well-known/lnurlp/:name', async (c) => {
   try {
-    const recipient = await resolveRecipient(c, c.req.param('name'), allowedMints(c), accountStatusConfig(c))
+    const mints = allowedMints(c)
+    const recipient = await resolveRecipient(c, c.req.param('name'), mints, accountStatusConfig(c, mints))
     if (!recipient) return lnurlError(c, 404, 'This address cannot receive payments.')
 
     const identifier = `${recipient.handle}@${addressDomain(c)}`
@@ -347,7 +352,7 @@ lightningApi.use('*', cors({
 lightningApi.get('/callback/:name', async (c) => {
   try {
     const mints = allowedMints(c)
-    const statusConfig = accountStatusConfig(c)
+    const statusConfig = accountStatusConfig(c, mints)
     if (mints.length === 0 || !statusConfig) {
       return lnurlError(c, 404, 'This address cannot receive payments.')
     }
@@ -445,7 +450,7 @@ lightningApi.put('/wallet', async (c) => {
   const body = await c.req.text()
   return authenticated(c, { body, requirePayload: true }, async (pubkey) => {
     const mints = allowedMints(c)
-    const statusConfig = accountStatusConfig(c)
+    const statusConfig = accountStatusConfig(c, mints)
     if (mints.length === 0 || !statusConfig) {
       return c.json({ ok: false, error: 'Lightning addresses are not enabled' }, 503)
     }
