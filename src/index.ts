@@ -13,6 +13,7 @@ import publicRoutes from './routes/public'
 import internalAtproto from './routes/internal-atproto'
 import internalDeletion from './routes/internal-deletion'
 import internalImport from './routes/internal-import'
+import internalVerifiedMinor from './routes/internal-verified-minor'
 import { sweepFastlyNames } from './utils/fastly-sweep'
 import { desiredUsernameSyncItem } from './utils/username-fastly-reconcile'
 import { getUsernameSyncStates, getUsernamesUpdatedSince, expireStaleReservations, expireHolds, getQueuedFastlySyncTasks, enqueueFastlySyncTask, clearFastlySyncTasks, markFastlySyncTaskFailures, getStaleReleaseAttempts, rollbackReleaseAttempt } from './db/queries'
@@ -30,6 +31,7 @@ type Bindings = {
   ATPROTO_SYNC_TOKEN?: string
   USERNAME_IMPORT_TOKEN?: string
   DELETION_COORDINATOR_TOKEN?: string
+  VERIFIED_MINOR_SYNC_TOKEN?: string
   KEYCAST_URL?: string
   KEYCAST_CLIENT_ID?: string
   AP_ACTOR_BASE_URL?: string
@@ -81,6 +83,7 @@ app.route('/api/admin', admin)
 app.route('/api/internal', internalAtproto)
 app.route('/api/internal', internalDeletion)
 app.route('/api/internal', internalImport)
+app.route('/api/internal', internalVerifiedMinor)
 
 // NIP-05
 app.route('', nip05)
