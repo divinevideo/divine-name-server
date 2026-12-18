@@ -41,6 +41,7 @@ export async function isVerifiedMinor(db: D1Database, pubkey: string): Promise<b
     const row = await db.prepare('SELECT 1 AS marked FROM verified_minors WHERE pubkey = ?').bind(pubkey).first()
     return row !== null
   } catch (error) {
+    // TODO(#121): drop this fallback once a deploy can no longer run ahead of its migrations.
     if (!/no such table: verified_minors/i.test(String(error))) throw error
     console.error('verified_minors table is missing; apply migration 0020')
     return false
