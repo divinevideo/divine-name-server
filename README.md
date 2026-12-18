@@ -139,6 +139,8 @@ Bindings and variables live in `wrangler.toml`.
 | `LIGHTNING_CALLBACK_BASE_URL` | var | Origin that reaches this Worker's `/api` routes, used in the invoice callback URL. Defaults to the origin the lookup request arrived on. That default is right as long as whatever forwards the lookup here sends this Worker's own host name, as the edge router's forward does; set it explicitly otherwise |
 | `LIGHTNING_CALLBACK_IP_LIMITER`, `LIGHTNING_CALLBACK_RECIPIENT_LIMITER` | rate limit bindings | Per-client limits on the invoice callback, defined in `wrangler.toml`: 30 invoices a minute per client address, and 5 a minute per client address for one recipient. Optional in code; without them only the per-recipient limits apply |
 | `LIGHTNING_MAX_SENDABLE_SATS` | var | Largest single payment accepted, in sats (default `100000`) |
+| `ACCOUNT_STATUS_BATCH_URL` | var | Funnelcake read-only batch account-status endpoint (`https://relay.divine.video/api/admin/users/status`), checked in under `[vars]` |
+| `ACCOUNT_STATUS_BATCH_TOKEN` | secret | Read-only bearer token for `ACCOUNT_STATUS_BATCH_URL` (`wrangler secret put`). Required alongside `LIGHTNING_ALLOWED_MINTS`; Lightning address lookups, callbacks, and wallet registration fail closed until it is set |
 
 Routes (Worker + zones) and the cron trigger are also declared in `wrangler.toml`.
 
@@ -278,7 +280,7 @@ All identity responses send `Cache-Control: public, max-age=60`.
 
 ### Lightning addresses
 
-Off unless `LIGHTNING_ALLOWED_MINTS` is set. A member registers the Cashu mint their wallet uses and their wallet's public key. Anyone can then pay `<username>@<domain>` from a Lightning wallet:
+Off unless both `LIGHTNING_ALLOWED_MINTS` and `ACCOUNT_STATUS_BATCH_TOKEN` (with `ACCOUNT_STATUS_BATCH_URL`) are set. A member registers the Cashu mint their wallet uses and their wallet's public key. Anyone can then pay `<username>@<domain>` from a Lightning wallet:
 
 1. The payer's wallet reads `/.well-known/lnurlp/<username>` and calls the `callback` it names with an amount.
 2. The Worker asks the member's mint for an invoice whose ecash is locked to the member's wallet key (a NUT-20 locked mint quote), records the quote, and returns the invoice.
@@ -291,7 +293,7 @@ The Worker never holds a balance: the mint releases the ecash only for a signatu
 | `GET` | `/.well-known/lnurlp/<name>` | none | LNURL-pay lookup document (LUD-06, LUD-16) |
 | `GET` | `/api/lightning/callback/<name>?amount=<msat>&comment=<text>` | none | Returns `{ "pr": "<invoice>", "routes": [] }` |
 | `GET` | `/api/lightning/wallet` | NIP-98 | The caller's registered mint and wallet key |
-| `PUT` | `/api/lightning/wallet` | NIP-98 with `payload` tag | Register or replace `{ "mint_url", "wallet_pubkey" }`. Needs an active username: `409` with `code: "no_active_username"` otherwise |
+| `PUT` | `/api/lightning/wallet` | NIP-98 with `payload` tag | Register or replace `{ "mint_url", "wallet_pubkey" }`. Needs an active username (`409` `no_active_username`) and an active, non-restricted account (`403` `account_restricted`; `503` `account_status_unavailable` if status cannot be verified) |
 | `DELETE` | `/api/lightning/wallet` | NIP-98 | Stop the address resolving; issued quotes stay listed |
 | `GET` | `/api/lightning/quotes` | NIP-98 | The caller's unclaimed quotes, oldest first, 200 per page. `?state=all` adds claimed ones; pass the response's `next_cursor` back as `?cursor=` for the next page |
 | `POST` | `/api/lightning/quotes/collected` | NIP-98 with `payload` tag | Report `{ "quotes": [{ "mint_url", "quote_id" }] }` as claimed |
@@ -332,7 +334,8 @@ The Worker never holds a balance: the mint releases the ecash only for a signatu
 
 Rules worth knowing:
 
-- An address resolves only for an active username whose owner has registered a wallet on a mint that is still in the allowlist. Older imported names that today's claim rules would reject (an underscore or a dot) resolve as given. A name is matched in its canonical form and as given, against active accounts only. If that reaches two active accounts (for example an older row holding a Unicode name literally, beside another account holding its punycode form), the name resolves to neither, and the wallet endpoints report `lightning_address: null` for an account whose address would not reach it. Reservations and released names never make a name ambiguous.
+- An address resolves only for an active username whose owner has registered a wallet on a mint that is still in the allowlist and whose account is currently `active` in Funnelcake's read-only batch account-status endpoint (`ACCOUNT_STATUS_BATCH_URL`). Older imported names that today's claim rules would reject (an underscore or a dot) resolve as given. A name is matched in its canonical form and as given, against active accounts only. If that reaches two active accounts (for example an older row holding a Unicode name literally, beside another account holding its punycode form), the name resolves to neither, and the wallet endpoints report `lightning_address: null` for an account whose address would not reach it. Reservations and released names never make a name ambiguous.
+- Suspended, banned, self-deactivated, and age-review-closed accounts stop resolving (`GET /.well-known/lnurlp/:name` and `GET /api/lightning/callback/:name` return `404` with `Cache-Control: no-store`, matching unknown or unregistered names) and cannot register wallets (`PUT /api/lightning/wallet` returns `403` with `code: "account_restricted"`). The invoice callback checks enforcement status both before calling the mint and again before storing or returning the invoice. If `ACCOUNT_STATUS_BATCH_URL` or `ACCOUNT_STATUS_BATCH_TOKEN` is unset or invalid, or if Funnelcake cannot be reached or returns an unexpected response, receiving fails closed (`404` on lookup and callback, `503` on registration). Withdraw, export, and retraction stay allowed: `GET /api/lightning/wallet` still returns the stored wallet (with `lightning_address: null`), and `DELETE /api/lightning/wallet`, `GET /api/lightning/quotes`, `POST /api/lightning/quotes/collected`, and the hourly quote-cleanup cron do not depend on enforcement status.
 - `wallet_pubkey` is the 64-character x-only key (a 66-character compressed key is accepted and stored as x-only). It must be a point on the curve and must not be the account's own Nostr key. Quotes are locked to `02` + that key.
 - `amount` must be a whole number of sats between 1 and the configured maximum. A mint issues whole sats only.
 - `expires_at` is when the invoice stops being payable: the later of the expiry written in the invoice itself and the one the mint reports. An invoice whose expiry cannot be read is not returned to the payer.
@@ -347,6 +350,7 @@ Rules worth knowing:
 Known limits:
 
 - **The rate limits slow abuse down; they do not prevent it.** A single client address cannot use up a recipient's hourly allowance, but callers spread over several addresses can, and each unpaid invoice is a row the recipient's app has to page past until the hourly cleanup (50 quotes a run, across all accounts) removes it.
+- **Enforcement follows Funnelcake's status snapshot window, and already-issued invoices remain payable at the mint.** `POST /api/admin/users/status` serves Funnelcake's in-process account-status snapshot (refreshed every 10 seconds, bounded to at most 60 seconds stale before falling back to direct reads). `Cache-Control: no-store` prevents edge or client caching from widening that window, and the callback rechecks status after the mint answers, but an invoice already returned to a payer remains payable according to its mint terms (and claimable by the owner via `/api/lightning/quotes`).
 - **Deleting an account keeps the payments it has not collected.** Account deletion removes the registration and the record of claimed quotes. Unclaimed quotes stay, with their payer comments cleared, because one may hold a payment; the account's key can still list and claim them without a username. The hourly cleanup removes each one its mint reports unpaid. A quote that was paid and is never claimed is kept indefinitely, along with the account's public key and the amount. So is an unpaid one whose mint has left the allowlist, or any unpaid one while the allowlist is empty or unusable, because the cleanup asks only allowed mints.
 - **A captured `DELETE /api/lightning/wallet` request can be replayed for 60 seconds.** It carries no body to bind the signature to. The effect is limited to removing that same account's registration, which the app can restore.
 
@@ -358,11 +362,12 @@ Known limits:
 Turning it on, in this order:
 
 1. Apply migration `0019` to production (`npx wrangler d1 migrations apply divine-name-server-db --remote`). Do this before the code that uses it is deployed; the migration only adds two empty tables.
-2. Deploy the Worker.
-3. Have the edge forward `divine.video/.well-known/lnurlp/*` to this Worker.
-4. Set the allowlist: `npx wrangler secret put LIGHTNING_ALLOWED_MINTS`. Until this is set, lookups answer 404 and registration answers 503.
+2. Set the account-status token: `npx wrangler secret put ACCOUNT_STATUS_BATCH_TOKEN` (matching Funnelcake's read-only `ACCOUNT_STATUS_BATCH_TOKEN`). `ACCOUNT_STATUS_BATCH_URL` is checked in under `[vars]` in `wrangler.toml`.
+3. Deploy the Worker.
+4. Have the edge forward `divine.video/.well-known/lnurlp/*` to this Worker.
+5. Set the allowlist: `npx wrangler secret put LIGHTNING_ALLOWED_MINTS`. Until both `LIGHTNING_ALLOWED_MINTS` and `ACCOUNT_STATUS_BATCH_TOKEN` are set, lookups answer 404 and registration answers 503.
 
-To turn it off again, delete that secret. Quotes already issued stay listed for their owners.
+To turn it off again, delete either secret. Quotes already issued stay listed for their owners.
 
 ### Admin API (`/api/admin`)
 

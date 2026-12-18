@@ -37,6 +37,8 @@ type Bindings = {
   LIGHTNING_ADDRESS_DOMAIN?: string
   LIGHTNING_CALLBACK_BASE_URL?: string
   LIGHTNING_MAX_SENDABLE_SATS?: string
+  ACCOUNT_STATUS_BATCH_URL?: string
+  ACCOUNT_STATUS_BATCH_TOKEN?: string
 }
 
 const app = new Hono<{ Bindings: Bindings }>()
