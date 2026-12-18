@@ -1222,6 +1222,36 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       expect(walletCount()).toEqual({ n: 0 })
     })
 
+    it('refuses a registration when the mark lands just after its write', async () => {
+      // The write succeeds, then the mark arrives and removes it before the
+      // route replies, so the reply must not report a registration.
+      const marksAfterWrite = {
+        prepare(sql: string) {
+          const statement = db.prepare(sql)
+          if (!sql.includes('INSERT INTO lightning_wallets')) return statement
+          return {
+            bind: (...params: unknown[]) => ({
+              first: async () => {
+                const row = await statement.bind(...params).first()
+                const mark = await syncMark('PUT', alice.pubkey)
+                expect(await mark.json()).toMatchObject({ ok: true, registration_removed: true })
+                return row
+              },
+            }),
+          }
+        },
+        batch: (statements: D1PreparedStatement[]) => db.batch(statements),
+      }
+
+      const res = await signed(alice, 'PUT', `${API}/wallet`, { mint_url: MINT, wallet_pubkey: WALLET_KEY }, {
+        e: { DB: marksAfterWrite },
+      })
+
+      expect(res.status).toBe(403)
+      expect(await res.json()).toMatchObject({ ok: false, code: 'account_restricted' })
+      expect(walletCount()).toEqual({ n: 0 })
+    })
+
     it('reports no address on GET /api/lightning/wallet, without asking Funnelcake', async () => {
       seedWallet(alice.pubkey)
       markOnly(alice.pubkey)
