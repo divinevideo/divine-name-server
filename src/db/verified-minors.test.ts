@@ -96,9 +96,9 @@ describe.skipIf(!sqliteAvailable())('verified minors', () => {
   })
 
   it('leaves no registration when one is attempted while the mark is being recorded', async () => {
-    // Another request can write between any two statements that do not share
-    // a batch. Attempt a registration after each such statement; none may
-    // outlast the mark.
+    // Another request can write after any statement or batch that runs on its
+    // own, but not inside a batch. Attempt a registration at each of those
+    // points; none may outlast the mark.
     seedUsername(sqlite, { name: 'minor', pubkey: MINOR })
     const { id } = sqlite.prepare('SELECT id FROM usernames WHERE pubkey = ?').get(MINOR) as { id: number }
     seedWallet(MINOR)
@@ -106,26 +106,30 @@ describe.skipIf(!sqliteAvailable())('verified minors', () => {
       pubkey: MINOR, usernameId: id, mintUrl: MINT, walletPubkey: 'c'.repeat(64),
     }, 600)
     let inBatch = false
+    const thenRegister = async <T>(result: T): Promise<T> => {
+      if (!inBatch) await register()
+      return result
+    }
     const interleaved = {
       prepare: (sql: string) => ({
         bind: (...params: unknown[]) => {
           const statement = db.prepare(sql).bind(...params)
           return {
-            run: async () => {
-              const result = await statement.run()
-              if (!inBatch) await register()
-              return result
-            },
+            run: async () => thenRegister(await statement.run()),
+            first: async () => thenRegister(await statement.first()),
+            all: async () => thenRegister(await statement.all()),
           }
         },
       }),
       async batch(statements: D1PreparedStatement[]) {
         inBatch = true
+        let results
         try {
-          return await db.batch(statements)
+          results = await db.batch(statements)
         } finally {
           inBatch = false
         }
+        return thenRegister(results)
       },
     } as unknown as D1Database
 
