@@ -38,8 +38,10 @@ export async function getLightningWallet(db: D1Database, pubkey: string): Promis
  * only while the referenced username row is still active for this pubkey.
  *
  * Returns null if the username was released, revoked, or reassigned concurrently
- * (for example while an upstream account-status check was in flight), so deletion
- * cleanup cannot be undone by a racing write.
+ * (for example while an upstream account-status check was in flight), so a write
+ * that lands after the username stops being active cannot recreate the
+ * registration. It does not cover a write that lands between the legacy
+ * `POST /api/username/release` removing Lightning data and burning the name.
  */
 export async function upsertLightningWalletForActiveUsername(
   db: D1Database,
