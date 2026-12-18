@@ -166,16 +166,11 @@ describe.skipIf(!sqliteAvailable())('PUT and DELETE /api/internal/users/:pubkey/
     const bare = createSqlite()
     applyMigrations(bare, { stopBefore: '0020' })
 
-    const res = await worker.fetch(
-      new Request(`https://names.divine.video/api/internal/users/${MINOR}/verified-minor`, {
-        method: 'PUT', headers: { Authorization: `Bearer ${TOKEN}` },
-      }),
-      env({ DB: asD1(bare) }),
-      ctx
-    )
-
-    expect(res.status).toBe(500)
-    expect(await res.json()).toEqual({ ok: false, error: 'Internal server error' })
+    for (const method of ['PUT', 'DELETE'] as const) {
+      const res = await call(method, MINOR, { e: { DB: asD1(bare) } })
+      expect(res.status).toBe(500)
+      expect(await res.json()).toEqual({ ok: false, error: 'Internal server error' })
+    }
     bare.close()
   })
 })
