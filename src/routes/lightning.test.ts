@@ -325,7 +325,6 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       expect(res.status).toBe(200)
       expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*')
       expect(res.headers.get('Cache-Control')).toBe('no-store')
-      expect(res.headers.get('Cache-Control')).toBe('no-store')
       expect(await res.json()).toEqual({ pr: INVOICE, routes: [] })
 
       const [url, init] = mintCalls()[0]
