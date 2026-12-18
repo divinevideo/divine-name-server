@@ -105,48 +105,50 @@ describe.skipIf(!sqliteAvailable())('verified minors', () => {
     const register = () => upsertLightningWalletForActiveUsername(db, {
       pubkey: MINOR, usernameId: id, mintUrl: MINT, walletPubkey: 'c'.repeat(64),
     }, 600)
-    let inBatch = false
     let running = false
-    const attempts: unknown[] = []
-    // Two statements in flight at once could be split by another request in
-    // either order, so the wrapper refuses them instead of modelling that.
+    const attempts: Array<{ marked: boolean; registered: unknown }> = []
+    // Two statements or batches in flight at once could be split by another
+    // request in either order, so the wrapper refuses them instead of
+    // modelling that.
     const alone = async <T>(execute: () => Promise<T>): Promise<T> => {
-      if (inBatch) return execute()
       if (running) throw new Error('mark statements must not run concurrently')
       running = true
       try {
         const result = await execute()
-        attempts.push(await register())
+        attempts.push({ marked: marks().length > 0, registered: await register() })
         return result
       } finally {
         running = false
       }
     }
+    // A batch is handed the statements it was built from, so nothing runs
+    // between them.
+    const unwrapped = new WeakMap<object, D1PreparedStatement>()
     const interleaved = {
       prepare: (sql: string) => ({
         bind: (...params: unknown[]) => {
           const statement = db.prepare(sql).bind(...params)
-          return {
+          const wrapped = {
             run: () => alone(() => statement.run()),
             first: () => alone(() => statement.first()),
             all: () => alone(() => statement.all()),
           }
+          unwrapped.set(wrapped, statement)
+          return wrapped
         },
       }),
-      batch: (statements: D1PreparedStatement[]) => alone(async () => {
-        inBatch = true
-        try {
-          return await db.batch(statements)
-        } finally {
-          inBatch = false
-        }
-      }),
+      batch: (statements: D1PreparedStatement[]) => alone(() => db.batch(
+        statements.map(statement => unwrapped.get(statement) ?? statement)
+      )),
     } as unknown as D1Database
 
     await markVerifiedMinor(interleaved, MINOR, 500)
 
-    expect(attempts.length).toBeGreaterThan(0)
-    expect(attempts).toEqual(attempts.map(() => null))
+    // A registration made before the mark exists is fine: marking removes it.
+    // Once the mark exists, every attempt must be refused.
+    const afterMark = attempts.filter(attempt => attempt.marked)
+    expect(afterMark.length).toBeGreaterThan(0)
+    expect(afterMark.map(attempt => attempt.registered)).toEqual(afterMark.map(() => null))
     expect(wallets()).toEqual([])
     expect(marks()).toEqual([{ pubkey: MINOR, marked_at: 500 }])
   })
