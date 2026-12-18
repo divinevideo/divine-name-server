@@ -1,0 +1,109 @@
+// ABOUTME: Tests for the record of accounts marked as minors and what marking removes.
+// ABOUTME: Runs against a real SQLite database with the full migration chain applied.
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { applyMigrations, asD1, createSqlite, createSqliteD1, sqliteAvailable, type SqliteDb } from './sqlite-test-helpers'
+import { clearVerifiedMinor, isVerifiedMinor, markVerifiedMinor } from './verified-minors'
+
+const MINT = 'https://mint.example.com'
+const MINOR = 'a'.repeat(64)
+const OTHER = 'b'.repeat(64)
+
+describe.skipIf(!sqliteAvailable())('verified minors', () => {
+  let db: D1Database
+  let sqlite: SqliteDb
+
+  function seedWallet(pubkey: string) {
+    sqlite.prepare(
+      'INSERT INTO lightning_wallets (pubkey, mint_url, wallet_pubkey, created_at, updated_at) VALUES (?, ?, ?, 1, 1)'
+    ).run(pubkey, MINT, 'c'.repeat(64))
+  }
+
+  function seedQuote(id: string, pubkey: string, collectedAt: number | null) {
+    sqlite.prepare(
+      `INSERT INTO lightning_mint_quotes
+         (mint_url, quote_id, pubkey, wallet_pubkey, amount_sats, comment, created_at, expires_at, collected_at)
+       VALUES (?, ?, ?, ?, 21, 'thanks for the loop', 100, 700, ?)`
+    ).run(MINT, id, pubkey, 'c'.repeat(64), collectedAt)
+  }
+
+  const wallets = () => sqlite.prepare('SELECT pubkey FROM lightning_wallets ORDER BY pubkey').all()
+  const marks = () => sqlite.prepare('SELECT pubkey, marked_at FROM verified_minors ORDER BY pubkey').all()
+
+  beforeEach(() => {
+    ;({ db, sqlite } = createSqliteD1())
+  })
+
+  afterEach(() => sqlite.close())
+
+  it('records the mark and removes that account\'s registration, and nobody else\'s', async () => {
+    seedWallet(MINOR)
+    seedWallet(OTHER)
+
+    expect(await markVerifiedMinor(db, MINOR, 500)).toEqual({ registrationRemoved: true })
+
+    expect(marks()).toEqual([{ pubkey: MINOR, marked_at: 500 }])
+    expect(wallets()).toEqual([{ pubkey: OTHER }])
+    expect(await isVerifiedMinor(db, MINOR)).toBe(true)
+    expect(await isVerifiedMinor(db, OTHER)).toBe(false)
+  })
+
+  it('keeps every quote already issued, claimed or not, so the account can still collect its money', async () => {
+    seedWallet(MINOR)
+    seedQuote('claimed', MINOR, 400)
+    seedQuote('maybe-paid', MINOR, null)
+
+    await markVerifiedMinor(db, MINOR, 500)
+
+    expect(sqlite.prepare('SELECT quote_id, comment, collected_at FROM lightning_mint_quotes ORDER BY quote_id').all()).toEqual([
+      { quote_id: 'claimed', comment: 'thanks for the loop', collected_at: 400 },
+      { quote_id: 'maybe-paid', comment: 'thanks for the loop', collected_at: null },
+    ])
+  })
+
+  it('marks an account that has no registration, so it cannot register later', async () => {
+    expect(await markVerifiedMinor(db, MINOR, 500)).toEqual({ registrationRemoved: false })
+    expect(await isVerifiedMinor(db, MINOR)).toBe(true)
+  })
+
+  it('keeps the first mark time when the same mark is sent again', async () => {
+    await markVerifiedMinor(db, MINOR, 500)
+    expect(await markVerifiedMinor(db, MINOR, 900)).toEqual({ registrationRemoved: false })
+    expect(marks()).toEqual([{ pubkey: MINOR, marked_at: 500 }])
+  })
+
+  it('lifts the mark without bringing back the registration it removed', async () => {
+    seedWallet(MINOR)
+    await markVerifiedMinor(db, MINOR, 500)
+
+    await clearVerifiedMinor(db, MINOR)
+
+    expect(await isVerifiedMinor(db, MINOR)).toBe(false)
+    expect(marks()).toEqual([])
+    expect(wallets()).toEqual([])
+  })
+
+  it('treats lifting a mark that is not there as done', async () => {
+    await expect(clearVerifiedMinor(db, MINOR)).resolves.toBeUndefined()
+  })
+})
+
+describe.skipIf(!sqliteAvailable())('isVerifiedMinor before migration 0020', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  it('reports nothing marked, since no mark can be stored until the table exists', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const bare = createSqlite()
+    applyMigrations(bare, { stopBefore: '0020' })
+
+    await expect(isVerifiedMinor(asD1(bare), MINOR)).resolves.toBe(false)
+    expect(errors).toHaveBeenCalledWith('verified_minors table is missing; apply migration 0020')
+    bare.close()
+  })
+
+  it('throws any other failure, so a caller fails closed', async () => {
+    const { db, sqlite } = createSqliteD1()
+    sqlite.close()
+    await expect(isVerifiedMinor(db, MINOR)).rejects.toThrow()
+  })
+})
