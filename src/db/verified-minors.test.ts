@@ -106,35 +106,47 @@ describe.skipIf(!sqliteAvailable())('verified minors', () => {
       pubkey: MINOR, usernameId: id, mintUrl: MINT, walletPubkey: 'c'.repeat(64),
     }, 600)
     let inBatch = false
-    const thenRegister = async <T>(result: T): Promise<T> => {
-      if (!inBatch) await register()
-      return result
+    let running = false
+    const attempts: unknown[] = []
+    // Two statements in flight at once could be split by another request in
+    // either order, so the wrapper refuses them instead of modelling that.
+    const alone = async <T>(execute: () => Promise<T>): Promise<T> => {
+      if (inBatch) return execute()
+      if (running) throw new Error('mark statements must not run concurrently')
+      running = true
+      try {
+        const result = await execute()
+        attempts.push(await register())
+        return result
+      } finally {
+        running = false
+      }
     }
     const interleaved = {
       prepare: (sql: string) => ({
         bind: (...params: unknown[]) => {
           const statement = db.prepare(sql).bind(...params)
           return {
-            run: async () => thenRegister(await statement.run()),
-            first: async () => thenRegister(await statement.first()),
-            all: async () => thenRegister(await statement.all()),
+            run: () => alone(() => statement.run()),
+            first: () => alone(() => statement.first()),
+            all: () => alone(() => statement.all()),
           }
         },
       }),
-      async batch(statements: D1PreparedStatement[]) {
+      batch: (statements: D1PreparedStatement[]) => alone(async () => {
         inBatch = true
-        let results
         try {
-          results = await db.batch(statements)
+          return await db.batch(statements)
         } finally {
           inBatch = false
         }
-        return thenRegister(results)
-      },
+      }),
     } as unknown as D1Database
 
     await markVerifiedMinor(interleaved, MINOR, 500)
 
+    expect(attempts.length).toBeGreaterThan(0)
+    expect(attempts).toEqual(attempts.map(() => null))
     expect(wallets()).toEqual([])
     expect(marks()).toEqual([{ pubkey: MINOR, marked_at: 500 }])
   })
