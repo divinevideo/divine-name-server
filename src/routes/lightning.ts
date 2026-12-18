@@ -159,9 +159,11 @@ async function withinRateLimit(limiter: RateLimiter | undefined, key: string): P
 
 /**
  * The account behind an address and the wallet it registered, or null when the
- * address cannot take a payment right now. Every such case looks the same to a
- * payer, so a caller cannot tell an unknown name from one without a wallet or
- * one whose account is suspended or banned.
+ * address cannot take a payment right now. Every such case gets the same
+ * response, so its body does not tell an unknown name from one without a wallet
+ * or one whose account is suspended or banned. Its timing can: only a name with
+ * a wallet on an allowed mint waits for the account-status call, so that 404
+ * takes a round trip longer than the 404 for an unknown name.
  */
 async function resolveRecipient(
   c: Ctx,
