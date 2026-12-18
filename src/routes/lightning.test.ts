@@ -4,7 +4,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import worker from '../index'
 import { createExecutionContext } from '../db/test-helpers'
-import { createSqliteD1, seedUsername, sqliteAvailable, type SqliteDb } from '../db/sqlite-test-helpers'
+import {
+  applyMigrations, asD1, createSqlite, createSqliteD1, seedUsername, sqliteAvailable, type SqliteDb,
+} from '../db/sqlite-test-helpers'
 import { createTestSigner, nip98Header, type TestSigner } from '../middleware/nip98-test-helpers'
 import { buildInvoice } from '../utils/lightning-test-helpers'
 
@@ -1125,6 +1127,170 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       expect(await removed.json()).toEqual({ ok: true, removed: true })
 
       expect(statusCalls()).toEqual([])
+    })
+  })
+
+  describe('accounts marked as minors', () => {
+    const SYNC_TOKEN = 'verified-minor-sync-token'
+
+    /** Record only the mark, leaving any registration in place, as no route does on its own. */
+    function markOnly(pubkey: string) {
+      sqlite.prepare('INSERT INTO verified_minors (pubkey, marked_at) VALUES (?, 1)').run(pubkey)
+    }
+
+    function syncMark(method: 'PUT' | 'DELETE', pubkey: string) {
+      return worker.fetch(new Request(`https://names.divine.video/api/internal/users/${pubkey}/verified-minor`, {
+        method, headers: { Authorization: `Bearer ${SYNC_TOKEN}` },
+      }), env({ VERIFIED_MINOR_SYNC_TOKEN: SYNC_TOKEN }), ctx)
+    }
+
+    const walletCount = () => sqlite.prepare('SELECT COUNT(*) AS n FROM lightning_wallets').get()
+
+    it('neither resolves the address nor issues an invoice, even while a registration is still stored', async () => {
+      seedWallet(alice.pubkey)
+      markOnly(alice.pubkey)
+
+      const lookup = await get('https://divine.video/.well-known/lnurlp/alice')
+      expect(lookup.status).toBe(404)
+      expect(lookup.headers.get('Cache-Control')).toBe('no-store')
+      expect(await lookup.json()).toEqual({ status: 'ERROR', reason: 'This address cannot receive payments.' })
+
+      const callback = await get(`${API}/callback/alice?amount=21000`)
+      expect(callback.status).toBe(404)
+      expect(await callback.json()).toEqual({ status: 'ERROR', reason: 'This address cannot receive payments.' })
+
+      expect(statusCalls()).toEqual([])
+      expect(mintCalls()).toEqual([])
+      expect(quoteRows()).toEqual([])
+    })
+
+    it('does not store or return an invoice if the mark lands while the mint is answering', async () => {
+      seedWallet(alice.pubkey)
+      mintHandler = () => {
+        markOnly(alice.pubkey)
+        return Response.json(goodQuote())
+      }
+
+      const res = await get(`${API}/callback/alice?amount=21000`)
+
+      expect(res.status).toBe(404)
+      expect(await res.json()).toEqual({ status: 'ERROR', reason: 'This address cannot receive payments.' })
+      expect(mintCalls()).toHaveLength(1)
+      expect(quoteRows()).toEqual([])
+    })
+
+    it('refuses registration as for a restricted account, without asking Funnelcake, and stores nothing', async () => {
+      markOnly(alice.pubkey)
+
+      const res = await signed(alice, 'PUT', `${API}/wallet`, { mint_url: MINT, wallet_pubkey: WALLET_KEY })
+
+      expect(res.status).toBe(403)
+      expect(await res.json()).toEqual({
+        ok: false,
+        error: 'Account is not eligible to receive Lightning payments',
+        code: 'account_restricted',
+      })
+      expect(walletCount()).toEqual({ n: 0 })
+      expect(statusCalls()).toEqual([])
+    })
+
+    it('takes back a registration whose write lands after the account was marked', async () => {
+      // The mark arrives while Funnelcake is answering: after the route's first
+      // look at the mark, before its write.
+      accountStatusHandler = async (pubkeys) => {
+        expect((await syncMark('PUT', alice.pubkey)).status).toBe(200)
+        return Response.json({ statuses: Object.fromEntries(pubkeys.map(pubkey => [pubkey, 'active'])) })
+      }
+
+      const res = await signed(alice, 'PUT', `${API}/wallet`, { mint_url: MINT, wallet_pubkey: WALLET_KEY })
+
+      expect(res.status).toBe(403)
+      expect(await res.json()).toMatchObject({ ok: false, code: 'account_restricted' })
+      expect(walletCount()).toEqual({ n: 0 })
+    })
+
+    it('reports no address on GET /api/lightning/wallet, without asking Funnelcake', async () => {
+      seedWallet(alice.pubkey)
+      markOnly(alice.pubkey)
+
+      const res = await signed(alice, 'GET', `${API}/wallet`)
+
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({
+        ok: true,
+        wallet: { mint_url: MINT, wallet_pubkey: WALLET_KEY, updated_at: 100 },
+        lightning_address: null,
+      })
+      expect(statusCalls()).toEqual([])
+    })
+
+    it('keeps DELETE /wallet, GET /quotes and POST /quotes/collected open, so no payment is stranded', async () => {
+      seedWallet(alice.pubkey)
+      seedQuote({ quoteId: 'paid-before-the-mark', pubkey: alice.pubkey })
+      markOnly(alice.pubkey)
+
+      const listed = await signed(alice, 'GET', `${API}/quotes`)
+      expect(listed.status).toBe(200)
+      expect(((await listed.json()) as any).quotes.map((q: any) => q.quote_id)).toEqual(['paid-before-the-mark'])
+
+      const collected = await signed(alice, 'POST', `${API}/quotes/collected`, {
+        quotes: [{ mint_url: MINT, quote_id: 'paid-before-the-mark' }],
+      })
+      expect(collected.status).toBe(200)
+      expect(await collected.json()).toEqual({ ok: true, updated: 1 })
+
+      const removed = await signed(alice, 'DELETE', `${API}/wallet`)
+      expect(removed.status).toBe(200)
+      expect(await removed.json()).toEqual({ ok: true, removed: true })
+    })
+
+    it('stops the address when marked, and lets the account register again once the mark is lifted', async () => {
+      seedWallet(alice.pubkey)
+      expect((await get('https://divine.video/.well-known/lnurlp/alice')).status).toBe(200)
+
+      expect((await syncMark('PUT', alice.pubkey)).status).toBe(200)
+      expect((await get('https://divine.video/.well-known/lnurlp/alice')).status).toBe(404)
+      const refused = await signed(alice, 'PUT', `${API}/wallet`, { mint_url: MINT, wallet_pubkey: WALLET_KEY })
+      expect(refused.status).toBe(403)
+
+      expect((await syncMark('DELETE', alice.pubkey)).status).toBe(200)
+      // Lifting the mark does not restore the removed registration.
+      expect((await get('https://divine.video/.well-known/lnurlp/alice')).status).toBe(404)
+      const registered = await signed(alice, 'PUT', `${API}/wallet`, { mint_url: MINT, wallet_pubkey: WALLET_KEY })
+      expect(registered.status).toBe(200)
+      expect((await registered.json() as any).lightning_address).toBe('alice@divine.video')
+      expect((await get('https://divine.video/.well-known/lnurlp/alice')).status).toBe(200)
+    })
+
+    it('leaves other accounts unaffected', async () => {
+      const bob = createTestSigner()
+      seedUsername(sqlite, { name: 'bob', pubkey: bob.pubkey })
+      seedWallet(bob.pubkey)
+      markOnly(alice.pubkey)
+
+      expect((await get('https://divine.video/.well-known/lnurlp/bob')).status).toBe(200)
+      const registered = await signed(bob, 'PUT', `${API}/wallet`, { mint_url: MINT, wallet_pubkey: OTHER_WALLET_KEY })
+      expect(registered.status).toBe(200)
+    })
+
+    it('keeps receiving working for everyone before migration 0020 has run', async () => {
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+      sqlite.close()
+      sqlite = createSqlite()
+      applyMigrations(sqlite, { stopBefore: '0020' })
+      db = asD1(sqlite)
+      seedUsername(sqlite, { name: 'alice', pubkey: alice.pubkey })
+
+      const registered = await signed(alice, 'PUT', `${API}/wallet`, { mint_url: MINT, wallet_pubkey: WALLET_KEY })
+      expect(registered.status).toBe(200)
+      expect((await registered.json() as any).lightning_address).toBe('alice@divine.video')
+      expect((await get('https://divine.video/.well-known/lnurlp/alice')).status).toBe(200)
+      mintAnswers(goodQuote())
+      const invoice = await get(`${API}/callback/alice?amount=21000`)
+      expect(invoice.status).toBe(200)
+      expect(await invoice.json()).toEqual({ pr: INVOICE, routes: [] })
+      expect(errors).toHaveBeenCalledWith('verified_minors table is missing; apply migration 0020')
+      errors.mockRestore()
     })
   })
 

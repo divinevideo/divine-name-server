@@ -20,6 +20,7 @@ import {
   type MintQuoteCursor,
   type MintQuoteRef,
 } from '../db/lightning'
+import { isVerifiedMinor } from '../db/verified-minors'
 import {
   AccountStatusConfigError,
   checkAccountEnforcementStatus,
@@ -162,12 +163,24 @@ async function withinRateLimit(limiter: RateLimiter | undefined, key: string): P
 }
 
 /**
+ * Whether the account may receive a payment now: not marked as a minor, and
+ * active in Funnelcake. The mark is read first, from this service's own
+ * database, so a marked account costs no Funnelcake call.
+ */
+async function accountMayReceive(c: Ctx, statusConfig: AccountStatusConfig, pubkey: string): Promise<boolean> {
+  if (await isVerifiedMinor(c.env.DB, pubkey)) return false
+  return (await checkAccountEnforcementStatus(statusConfig, pubkey)) === 'active'
+}
+
+/**
  * The account behind an address and the wallet it registered, or null when the
  * address cannot take a payment right now. Every such case gets the same
  * response, so its body does not tell an unknown name from one without a wallet
- * or one whose account is suspended or banned. Its timing can: only a name with
- * a wallet on an allowed mint waits for the account-status call, so that 404
- * takes a round trip longer than the 404 for an unknown name.
+ * or one whose account is suspended, banned or marked as a minor. Its timing
+ * can: only a name with a wallet on an allowed mint waits for the
+ * account-status call, so that 404 takes a round trip longer than the 404 for
+ * an unknown name. Marking removes the registration, so a marked account
+ * normally answers as one without a wallet.
  */
 async function resolveRecipient(
   c: Ctx,
@@ -186,8 +199,7 @@ async function resolveRecipient(
   const wallet = await getLightningWallet(c.env.DB, pubkey)
   if (!wallet || !mints.includes(wallet.mint_url)) return null
 
-  const status = await checkAccountEnforcementStatus(statusConfig, pubkey)
-  if (status !== 'active') return null
+  if (!(await accountMayReceive(c, statusConfig, pubkey))) return null
 
   return { handle: username.username_canonical || username.name, usernameId: username.id, pubkey, wallet }
 }
@@ -211,12 +223,17 @@ async function lightningAddressFor(
   const resolved = await findUsernameForAddress(c.env.DB, handle)
   if (!resolved || resolved.id !== username.id) return null
 
-  if (!options.accountActive) {
-    const status = await checkAccountEnforcementStatus(statusConfig, pubkey)
-    if (status !== 'active') return null
-  }
+  if (!options.accountActive && !(await accountMayReceive(c, statusConfig, pubkey))) return null
 
   return `${handle}@${addressDomain(c)}`
+}
+
+function accountRestricted(c: Ctx) {
+  return c.json({
+    ok: false,
+    error: 'Account is not eligible to receive Lightning payments',
+    code: 'account_restricted',
+  }, 403)
 }
 
 function walletResponse(wallet: LightningWallet) {
@@ -403,11 +420,10 @@ lightningApi.get('/callback/:name', async (c) => {
       return lnurlError(c, 502, 'Could not create an invoice right now. Try again shortly.')
     }
 
-    // Recheck enforcement eligibility after the mint answers so a restriction
+    // Recheck eligibility after the mint answers so a restriction or mark
     // taking effect while the mint was responding fails closed before storing
     // or returning the invoice.
-    const postMintStatus = await checkAccountEnforcementStatus(statusConfig, recipient.pubkey)
-    if (postMintStatus !== 'active') {
+    if (!(await accountMayReceive(c, statusConfig, recipient.pubkey))) {
       return lnurlError(c, 404, 'This address cannot receive payments.')
     }
 
@@ -478,14 +494,12 @@ lightningApi.put('/wallet', async (c) => {
       return c.json({ ok: false, error: 'Claim a username before registering a wallet', code: 'no_active_username' }, 409)
     }
 
+    // A mark is answered as a restriction is, so the reply adds nothing a
+    // client has to learn to handle.
+    if (await isVerifiedMinor(c.env.DB, pubkey)) return accountRestricted(c)
+
     const status = await checkAccountEnforcementStatus(statusConfig, pubkey)
-    if (status === 'suspended' || status === 'banned') {
-      return c.json({
-        ok: false,
-        error: 'Account is not eligible to receive Lightning payments',
-        code: 'account_restricted',
-      }, 403)
-    }
+    if (status === 'suspended' || status === 'banned') return accountRestricted(c)
     if (status !== 'active') {
       return c.json({
         ok: false,
@@ -501,6 +515,12 @@ lightningApi.put('/wallet', async (c) => {
     )
     if (!wallet) {
       return c.json({ ok: false, error: 'Claim a username before registering a wallet', code: 'no_active_username' }, 409)
+    }
+    // A mark recorded while Funnelcake was answering removed whatever
+    // registration there was, then this write added one. Take it back.
+    if (await isVerifiedMinor(c.env.DB, pubkey)) {
+      await deleteLightningWallet(c.env.DB, pubkey)
+      return accountRestricted(c)
     }
     return c.json({
       ok: true,
