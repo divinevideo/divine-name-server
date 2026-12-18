@@ -2,7 +2,8 @@
 // ABOUTME: Runs against a real SQLite database with the full migration chain applied.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { applyMigrations, asD1, createSqlite, createSqliteD1, sqliteAvailable, type SqliteDb } from './sqlite-test-helpers'
+import { applyMigrations, asD1, createSqlite, createSqliteD1, seedUsername, sqliteAvailable, type SqliteDb } from './sqlite-test-helpers'
+import { insertMintQuoteForActiveRegistration, upsertLightningWalletForActiveUsername } from './lightning'
 import { clearVerifiedMinor, isVerifiedMinor, markVerifiedMinor } from './verified-minors'
 
 const MINT = 'https://mint.example.com'
@@ -64,6 +65,34 @@ describe.skipIf(!sqliteAvailable())('verified minors', () => {
   it('marks an account that has no registration, so it cannot register later', async () => {
     expect(await markVerifiedMinor(db, MINOR, 500)).toEqual({ registrationRemoved: false })
     expect(await isVerifiedMinor(db, MINOR)).toBe(true)
+  })
+
+  it('refuses a registration write even if eligibility was checked before the mark', async () => {
+    seedUsername(sqlite, { name: 'minor', pubkey: MINOR })
+    const { id } = sqlite.prepare('SELECT id FROM usernames WHERE pubkey = ?').get(MINOR) as { id: number }
+    await markVerifiedMinor(db, MINOR, 500)
+
+    const wallet = await upsertLightningWalletForActiveUsername(db, {
+      pubkey: MINOR, usernameId: id, mintUrl: MINT, walletPubkey: 'c'.repeat(64),
+    }, 501)
+
+    expect(wallet).toBeNull()
+    expect(wallets()).toEqual([])
+  })
+
+  it('refuses an invoice write for a marked account even with a stale registration', async () => {
+    seedUsername(sqlite, { name: 'minor', pubkey: MINOR })
+    const { id } = sqlite.prepare('SELECT id FROM usernames WHERE pubkey = ?').get(MINOR) as { id: number }
+    seedWallet(MINOR)
+    sqlite.prepare('INSERT INTO verified_minors (pubkey, marked_at) VALUES (?, 500)').run(MINOR)
+
+    const stored = await insertMintQuoteForActiveRegistration(db, {
+      mintUrl: MINT, quoteId: 'late-quote', pubkey: MINOR, usernameId: id,
+      walletPubkey: 'c'.repeat(64), amountSats: 21, comment: null, expiresAt: 700,
+    }, 501)
+
+    expect(stored).toBe(false)
+    expect(sqlite.prepare('SELECT quote_id FROM lightning_mint_quotes').all()).toEqual([])
   })
 
   it('keeps the first mark time when the same mark is sent again', async () => {

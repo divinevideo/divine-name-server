@@ -165,11 +165,13 @@ async function withinRateLimit(limiter: RateLimiter | undefined, key: string): P
 /**
  * Whether the account may receive a payment now: not marked as a minor, and
  * active in Funnelcake. The mark is read first, from this service's own
- * database, so a marked account costs no Funnelcake call.
+ * database, so a marked account costs no Funnelcake call. Check again after
+ * the network request in case the mark arrived while it was in flight.
  */
 async function accountMayReceive(c: Ctx, statusConfig: AccountStatusConfig, pubkey: string): Promise<boolean> {
   if (await isVerifiedMinor(c.env.DB, pubkey)) return false
-  return (await checkAccountEnforcementStatus(statusConfig, pubkey)) === 'active'
+  if ((await checkAccountEnforcementStatus(statusConfig, pubkey)) !== 'active') return false
+  return !(await isVerifiedMinor(c.env.DB, pubkey))
 }
 
 /**
@@ -513,19 +515,19 @@ lightningApi.put('/wallet', async (c) => {
       { pubkey, usernameId: username.id, mintUrl, walletPubkey },
       Math.floor(Date.now() / 1000)
     )
+    // Migration 0020 prevents the write itself if a mark arrived while the
+    // account status was being checked. Distinguish that from a released name.
     if (!wallet) {
+      if (await isVerifiedMinor(c.env.DB, pubkey)) return accountRestricted(c)
       return c.json({ ok: false, error: 'Claim a username before registering a wallet', code: 'no_active_username' }, 409)
     }
-    // A mark recorded while Funnelcake was answering removed whatever
-    // registration there was, then this write added one. Take it back.
-    if (await isVerifiedMinor(c.env.DB, pubkey)) {
-      await deleteLightningWallet(c.env.DB, pubkey)
-      return accountRestricted(c)
-    }
+    const address = await lightningAddressFor(c, pubkey, wallet, { accountActive: true, mints, statusConfig })
+    // A mark after a successful write atomically removes the registration.
+    if (await isVerifiedMinor(c.env.DB, pubkey)) return accountRestricted(c)
     return c.json({
       ok: true,
       wallet: walletResponse(wallet),
-      lightning_address: await lightningAddressFor(c, pubkey, wallet, { accountActive: true, mints, statusConfig }),
+      lightning_address: address,
     })
   })
 })

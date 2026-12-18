@@ -1164,6 +1164,19 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       expect(quoteRows()).toEqual([])
     })
 
+    it('refuses a lookup when the mark lands while Funnelcake is answering', async () => {
+      seedWallet(alice.pubkey)
+      accountStatusHandler = async (pubkeys) => {
+        expect((await syncMark('PUT', alice.pubkey)).status).toBe(200)
+        return Response.json({ statuses: Object.fromEntries(pubkeys.map(pubkey => [pubkey, 'active'])) })
+      }
+
+      const res = await get('https://divine.video/.well-known/lnurlp/alice')
+
+      expect(res.status).toBe(404)
+      expect(res.headers.get('Cache-Control')).toBe('no-store')
+    })
+
     it('does not store or return an invoice if the mark lands while the mint is answering', async () => {
       seedWallet(alice.pubkey)
       mintHandler = () => {
@@ -1194,7 +1207,7 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       expect(statusCalls()).toEqual([])
     })
 
-    it('takes back a registration whose write lands after the account was marked', async () => {
+    it('refuses a registration whose write lands after the account was marked', async () => {
       // The mark arrives while Funnelcake is answering: after the route's first
       // look at the mark, before its write.
       accountStatusHandler = async (pubkeys) => {
