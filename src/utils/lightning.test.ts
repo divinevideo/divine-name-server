@@ -1,6 +1,8 @@
 // ABOUTME: Tests for the Lightning address helpers: mint URL rules, wallet key checks,
 // ABOUTME: invoice amount parsing, and the locked mint-quote request.
 
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   LightningConfigError,
@@ -69,6 +71,14 @@ describe('parseAllowedMints', () => {
 
   it('throws on an entry that is not a usable mint URL, rather than silently dropping it', () => {
     expect(() => parseAllowedMints('https://mint.example.com,http://insecure.example.com')).toThrow(LightningConfigError)
+  })
+
+  it('parses the checked-in wrangler.toml [vars] default allowlist cleanly', () => {
+    const config = readFileSync(fileURLToPath(new URL('../../wrangler.toml', import.meta.url)), 'utf8')
+    const varsSection = config.split(/^\[vars\]\r?\n/m)[1]?.split(/^\[/m)[0] ?? ''
+    const raw = varsSection.match(/^LIGHTNING_ALLOWED_MINTS\s*=\s*"([^"]+)"/m)?.[1]
+    expect(raw).toBe('https://mint.minibits.cash/Bitcoin')
+    expect(parseAllowedMints(raw)).toEqual(['https://mint.minibits.cash/Bitcoin'])
   })
 })
 
