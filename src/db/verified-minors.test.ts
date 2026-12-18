@@ -95,6 +95,46 @@ describe.skipIf(!sqliteAvailable())('verified minors', () => {
     expect(sqlite.prepare('SELECT quote_id FROM lightning_mint_quotes').all()).toEqual([])
   })
 
+  it('leaves no registration when one is attempted while the mark is being recorded', async () => {
+    // Another request can write between any two statements that do not share
+    // a batch. Attempt a registration after each such statement; none may
+    // outlast the mark.
+    seedUsername(sqlite, { name: 'minor', pubkey: MINOR })
+    const { id } = sqlite.prepare('SELECT id FROM usernames WHERE pubkey = ?').get(MINOR) as { id: number }
+    seedWallet(MINOR)
+    const register = () => upsertLightningWalletForActiveUsername(db, {
+      pubkey: MINOR, usernameId: id, mintUrl: MINT, walletPubkey: 'c'.repeat(64),
+    }, 600)
+    let inBatch = false
+    const interleaved = {
+      prepare: (sql: string) => ({
+        bind: (...params: unknown[]) => {
+          const statement = db.prepare(sql).bind(...params)
+          return {
+            run: async () => {
+              const result = await statement.run()
+              if (!inBatch) await register()
+              return result
+            },
+          }
+        },
+      }),
+      async batch(statements: D1PreparedStatement[]) {
+        inBatch = true
+        try {
+          return await db.batch(statements)
+        } finally {
+          inBatch = false
+        }
+      },
+    } as unknown as D1Database
+
+    await markVerifiedMinor(interleaved, MINOR, 500)
+
+    expect(wallets()).toEqual([])
+    expect(marks()).toEqual([{ pubkey: MINOR, marked_at: 500 }])
+  })
+
   it('keeps the first mark time when the same mark is sent again', async () => {
     await markVerifiedMinor(db, MINOR, 500)
     expect(await markVerifiedMinor(db, MINOR, 900)).toEqual({ registrationRemoved: false })
