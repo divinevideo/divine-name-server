@@ -21,6 +21,12 @@ import {
   type MintQuoteRef,
 } from '../db/lightning'
 import {
+  AccountStatusConfigError,
+  checkAccountEnforcementStatus,
+  parseAccountStatusConfig,
+  type AccountStatusConfig,
+} from '../utils/account-status'
+import {
   LightningConfigError,
   MintRequestError,
   normalizeMintUrl,
@@ -45,6 +51,11 @@ export type LightningBindings = {
   LIGHTNING_CALLBACK_BASE_URL?: string
   // Largest single payment accepted, in sats.
   LIGHTNING_MAX_SENDABLE_SATS?: string
+  // Funnelcake read-only batch account-status endpoint and bearer token.
+  // Both are required alongside LIGHTNING_ALLOWED_MINTS so suspended, banned,
+  // or age-review-closed accounts never resolve or register Lightning addresses.
+  ACCOUNT_STATUS_BATCH_URL?: string
+  ACCOUNT_STATUS_BATCH_TOKEN?: string
   // Rate limits on the invoice callback, per client address and per client
   // address for one recipient. Optional: without them only the per-recipient
   // limits below apply.
@@ -88,6 +99,17 @@ function allowedMints(c: Ctx): string[] {
     // Fail closed: a typo in the allowlist disables the feature rather than widening it.
     if (error instanceof LightningConfigError) console.error('Lightning config error:', error.message)
     return []
+  }
+}
+
+/** Account enforcement status config, or null when unset or unusable. */
+function accountStatusConfig(c: Ctx): AccountStatusConfig | null {
+  try {
+    return parseAccountStatusConfig(c.env.ACCOUNT_STATUS_BATCH_URL, c.env.ACCOUNT_STATUS_BATCH_TOKEN)
+  } catch (error) {
+    // Fail closed: a bad status-endpoint configuration disables receiving rather than skipping enforcement.
+    if (error instanceof AccountStatusConfigError) console.error('Account status config error:', error.message)
+    return null
   }
 }
 
@@ -138,10 +160,16 @@ async function withinRateLimit(limiter: RateLimiter | undefined, key: string): P
 /**
  * The account behind an address and the wallet it registered, or null when the
  * address cannot take a payment right now. Every such case looks the same to a
- * payer, so a caller cannot tell an unknown name from one without a wallet.
+ * payer, so a caller cannot tell an unknown name from one without a wallet or
+ * one whose account is suspended or banned.
  */
-async function resolveRecipient(c: Ctx, rawName: string, mints: string[]): Promise<Recipient | null> {
-  if (mints.length === 0) return null
+async function resolveRecipient(
+  c: Ctx,
+  rawName: string,
+  mints: string[],
+  statusConfig: AccountStatusConfig | null
+): Promise<Recipient | null> {
+  if (mints.length === 0 || !statusConfig) return null
 
   const username = await findUsernameForAddress(c.env.DB, rawName)
   if (!username || username.status !== 'active' || !username.pubkey) return null
@@ -152,16 +180,36 @@ async function resolveRecipient(c: Ctx, rawName: string, mints: string[]): Promi
   const wallet = await getLightningWallet(c.env.DB, pubkey)
   if (!wallet || !mints.includes(wallet.mint_url)) return null
 
+  const status = await checkAccountEnforcementStatus(statusConfig, pubkey)
+  if (status !== 'active') return null
+
   return { handle: username.username_canonical || username.name, usernameId: username.id, pubkey, wallet }
 }
 
-async function lightningAddressFor(c: Ctx, pubkey: string): Promise<string | null> {
+async function lightningAddressFor(
+  c: Ctx,
+  pubkey: string,
+  wallet: LightningWallet,
+  options: { accountActive?: boolean; mints?: string[]; statusConfig?: AccountStatusConfig | null } = {}
+): Promise<string | null> {
+  const mints = options.mints ?? allowedMints(c)
+  if (!mints.includes(wallet.mint_url)) return null
+
+  const statusConfig = options.statusConfig !== undefined ? options.statusConfig : accountStatusConfig(c)
+  if (!statusConfig) return null
+
   const username = await getUsernameByPubkey(c.env.DB, pubkey)
   if (!username || username.status !== 'active') return null
   // Report an address only if paying it would reach this same account.
   const handle = username.username_canonical || username.name
   const resolved = await findUsernameForAddress(c.env.DB, handle)
   if (!resolved || resolved.id !== username.id) return null
+
+  if (!options.accountActive) {
+    const status = await checkAccountEnforcementStatus(statusConfig, pubkey)
+    if (status !== 'active') return null
+  }
+
   return `${handle}@${addressDomain(c)}`
 }
 
@@ -259,7 +307,7 @@ export const lightningWellKnown = new Hono<{ Bindings: LightningBindings }>()
 
 lightningWellKnown.get('/.well-known/lnurlp/:name', async (c) => {
   try {
-    const recipient = await resolveRecipient(c, c.req.param('name'), allowedMints(c))
+    const recipient = await resolveRecipient(c, c.req.param('name'), allowedMints(c), accountStatusConfig(c))
     if (!recipient) return lnurlError(c, 404, 'This address cannot receive payments.')
 
     const identifier = `${recipient.handle}@${addressDomain(c)}`
@@ -273,7 +321,7 @@ lightningWellKnown.get('/.well-known/lnurlp/:name', async (c) => {
         ['text/identifier', identifier],
       ]),
       commentAllowed: COMMENT_MAX_LENGTH,
-    }, 200, { ...PUBLIC_HEADERS, 'Cache-Control': 'public, max-age=60' })
+    }, 200, { ...PUBLIC_HEADERS, 'Cache-Control': 'no-store' })
   } catch (error) {
     console.error('Lightning address lookup error:', error)
     return c.json({ status: 'ERROR', reason: 'Internal server error' }, 500, PUBLIC_HEADERS)
@@ -297,8 +345,10 @@ lightningApi.use('*', cors({
 lightningApi.get('/callback/:name', async (c) => {
   try {
     const mints = allowedMints(c)
-    const recipient = await resolveRecipient(c, c.req.param('name'), mints)
-    if (!recipient) return lnurlError(c, 404, 'This address cannot receive payments.')
+    const statusConfig = accountStatusConfig(c)
+    if (mints.length === 0 || !statusConfig) {
+      return lnurlError(c, 404, 'This address cannot receive payments.')
+    }
 
     const amountParam = c.req.query('amount') ?? ''
     if (!/^\d{1,15}$/.test(amountParam)) return lnurlError(c, 400, 'amount is required, in millisatoshis.')
@@ -313,14 +363,19 @@ lightningApi.get('/callback/:name', async (c) => {
     const comment = c.req.query('comment') ?? ''
     if ([...comment].length > COMMENT_MAX_LENGTH) return lnurlError(c, 400, 'comment is too long.')
 
-    // Per client address first, overall and for this recipient, so one address
-    // cannot spend a recipient's allowance or lean on the mint. Then the
-    // per-recipient limits, which hold whatever the caller's address.
+    // Check the per-client overall limit before DB and enforcement lookups so a
+    // flooding client cannot amplify traffic against D1, Funnelcake, or mints.
     const client = c.req.header('CF-Connecting-IP') || 'unknown'
-    if (
-      !(await withinRateLimit(c.env.LIGHTNING_CALLBACK_IP_LIMITER, client)) ||
-      !(await withinRateLimit(c.env.LIGHTNING_CALLBACK_RECIPIENT_LIMITER, `${recipient.pubkey}:${client}`))
-    ) {
+    if (!(await withinRateLimit(c.env.LIGHTNING_CALLBACK_IP_LIMITER, client))) {
+      return lnurlError(c, 429, 'Too many invoices requested. Try again in a minute.')
+    }
+
+    const recipient = await resolveRecipient(c, c.req.param('name'), mints, statusConfig)
+    if (!recipient) return lnurlError(c, 404, 'This address cannot receive payments.')
+
+    // Per client address for this recipient, then the per-recipient limits
+    // that hold whatever the caller's address.
+    if (!(await withinRateLimit(c.env.LIGHTNING_CALLBACK_RECIPIENT_LIMITER, `${recipient.pubkey}:${client}`))) {
       return lnurlError(c, 429, 'Too many invoices requested. Try again in a minute.')
     }
 
@@ -372,7 +427,7 @@ lightningApi.get('/callback/:name', async (c) => {
 lightningApi.get('/wallet', (c) => authenticated(c, {}, async (pubkey) => {
   const wallet = await getLightningWallet(c.env.DB, pubkey)
   if (!wallet) return c.json({ ok: false, error: 'No wallet registered' }, 404)
-  return c.json({ ok: true, wallet: walletResponse(wallet), lightning_address: await lightningAddressFor(c, pubkey) })
+  return c.json({ ok: true, wallet: walletResponse(wallet), lightning_address: await lightningAddressFor(c, pubkey, wallet) })
 }))
 
 // NIP-98: register or replace the mint and wallet key behind the caller's address.
@@ -380,7 +435,10 @@ lightningApi.put('/wallet', async (c) => {
   const body = await c.req.text()
   return authenticated(c, { body, requirePayload: true }, async (pubkey) => {
     const mints = allowedMints(c)
-    if (mints.length === 0) return c.json({ ok: false, error: 'Lightning addresses are not enabled' }, 503)
+    const statusConfig = accountStatusConfig(c)
+    if (mints.length === 0 || !statusConfig) {
+      return c.json({ ok: false, error: 'Lightning addresses are not enabled' }, 503)
+    }
 
     const input = parseJsonObject(body)
     if (!input) return c.json({ ok: false, error: 'A JSON object body is required' }, 400)
@@ -405,8 +463,28 @@ lightningApi.put('/wallet', async (c) => {
       return c.json({ ok: false, error: 'Claim a username before registering a wallet', code: 'no_active_username' }, 409)
     }
 
+    const status = await checkAccountEnforcementStatus(statusConfig, pubkey)
+    if (status === 'suspended' || status === 'banned') {
+      return c.json({
+        ok: false,
+        error: 'Account is not eligible to receive Lightning payments',
+        code: 'account_restricted',
+      }, 403)
+    }
+    if (status !== 'active') {
+      return c.json({
+        ok: false,
+        error: 'Could not verify account status right now. Try again shortly.',
+        code: 'account_status_unavailable',
+      }, 503)
+    }
+
     const wallet = await upsertLightningWallet(c.env.DB, { pubkey, mintUrl, walletPubkey }, Math.floor(Date.now() / 1000))
-    return c.json({ ok: true, wallet: walletResponse(wallet), lightning_address: await lightningAddressFor(c, pubkey) })
+    return c.json({
+      ok: true,
+      wallet: walletResponse(wallet),
+      lightning_address: await lightningAddressFor(c, pubkey, wallet, { accountActive: true, mints, statusConfig }),
+    })
   })
 })
 

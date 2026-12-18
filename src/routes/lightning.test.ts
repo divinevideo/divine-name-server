@@ -18,6 +18,8 @@ vi.mock('../utils/fastly-sync', () => ({
 }))
 
 const MINT = 'https://mint.example.com'
+const ACCOUNT_STATUS_URL = 'https://relay.divine.video/api/admin/users/status'
+const ACCOUNT_STATUS_TOKEN = 'test-account-status-token'
 // x coordinates of the generator point and of 2G: two distinct valid x-only keys.
 const WALLET_KEY = '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798'
 const OTHER_WALLET_KEY = 'c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5'
@@ -33,6 +35,8 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
   let sqlite: SqliteDb
   let alice: TestSigner
   let fetchMock: ReturnType<typeof vi.fn>
+  let accountStatusHandler: (pubkeys: string[], init?: RequestInit) => Response | Promise<Response>
+  let mintHandler: (url: string, init?: RequestInit) => Response | Promise<Response>
 
   function env(overrides: Env = {}): any {
     return {
@@ -40,6 +44,8 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       ASSETS: { fetch: async () => new Response('not found', { status: 404 }) },
       LIGHTNING_ALLOWED_MINTS: MINT,
       LIGHTNING_CALLBACK_BASE_URL: 'https://names.divine.video',
+      ACCOUNT_STATUS_BATCH_URL: ACCOUNT_STATUS_URL,
+      ACCOUNT_STATUS_BATCH_TOKEN: ACCOUNT_STATUS_TOKEN,
       ...overrides,
     }
   }
@@ -69,7 +75,24 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
   }
 
   function mintAnswers(quote: Record<string, unknown>, status = 200) {
-    fetchMock.mockResolvedValue(new Response(JSON.stringify(quote), { status }))
+    mintHandler = () => new Response(JSON.stringify(quote), { status })
+  }
+
+  function accountStatusAnswers(status: 'active' | 'suspended' | 'banned' | Record<string, unknown>) {
+    accountStatusHandler = (pubkeys) => {
+      const statuses = typeof status === 'string'
+        ? Object.fromEntries(pubkeys.map(pubkey => [pubkey, status]))
+        : status
+      return new Response(JSON.stringify({ statuses }), { status: 200 })
+    }
+  }
+
+  function mintCalls() {
+    return fetchMock.mock.calls.filter(([url]) => String(url).startsWith(MINT))
+  }
+
+  function statusCalls() {
+    return fetchMock.mock.calls.filter(([url]) => String(url) === ACCOUNT_STATUS_URL)
   }
 
   const goodQuote = (id = 'quote-1') => ({
@@ -99,7 +122,19 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
     ;({ db, sqlite } = createSqliteD1())
     alice = createTestSigner()
     seedUsername(sqlite, { name: 'alice', pubkey: alice.pubkey })
-    fetchMock = vi.fn().mockRejectedValue(new Error('unexpected network call'))
+    accountStatusAnswers('active')
+    mintHandler = () => Promise.reject(new Error('unexpected mint call'))
+    fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url === ACCOUNT_STATUS_URL) {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { pubkeys?: string[] }
+        return accountStatusHandler(parsed.pubkeys ?? [], init)
+      }
+      if (url.startsWith(MINT)) {
+        return mintHandler(url, init)
+      }
+      throw new Error(`unexpected network call: ${url}`)
+    })
     vi.stubGlobal('fetch', fetchMock)
   })
 
@@ -116,6 +151,7 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
 
       expect(res.status).toBe(200)
       expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*')
+      expect(res.headers.get('Cache-Control')).toBe('no-store')
       const doc = await res.json() as any
       expect(doc.tag).toBe('payRequest')
       expect(doc.callback).toBe('https://names.divine.video/api/lightning/callback/alice')
@@ -289,9 +325,10 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       expect(res.status).toBe(200)
       expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*')
       expect(res.headers.get('Cache-Control')).toBe('no-store')
+      expect(res.headers.get('Cache-Control')).toBe('no-store')
       expect(await res.json()).toEqual({ pr: INVOICE, routes: [] })
 
-      const [url, init] = fetchMock.mock.calls[0]
+      const [url, init] = mintCalls()[0]
       expect(url).toBe(`${MINT}/v1/mint/quote/bolt11`)
       expect(init.redirect).toBe('manual')
       expect(JSON.parse(init.body)).toEqual({ amount: 21, unit: 'sat', pubkey: '02' + WALLET_KEY })
@@ -305,15 +342,15 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
     it('does not send the payer comment to the mint', async () => {
       mintAnswers(goodQuote())
       await get(`${API}/callback/alice?amount=21000&comment=private%20note`)
-      expect(fetchMock.mock.calls[0][1].body).not.toContain('private note')
+      expect(mintCalls()[0][1].body).not.toContain('private note')
     })
 
     it('does not store or return a quote if the wallet is unregistered before the mint replies', async () => {
-      fetchMock.mockImplementationOnce(async () => {
+      mintHandler = async () => {
         const removed = await signed(alice, 'DELETE', `${API}/wallet`)
         expect(removed.status).toBe(200)
         return Response.json(goodQuote())
-      })
+      }
 
       const res = await get(`${API}/callback/alice?amount=21000`)
 
@@ -326,10 +363,10 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       ['is released', `UPDATE usernames SET status = 'pending-release' WHERE username_canonical = 'alice'`],
       ['passes to another account', `UPDATE usernames SET pubkey = '${'b'.repeat(64)}' WHERE username_canonical = 'alice'`],
     ])('does not store or return a quote if the name %s before the mint replies', async (_label, change) => {
-      fetchMock.mockImplementationOnce(async () => {
+      mintHandler = async () => {
         sqlite.exec(change)
         return Response.json(goodQuote())
-      })
+      }
 
       const res = await get(`${API}/callback/alice?amount=21000`)
 
@@ -379,12 +416,12 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
     })
 
     it('returns no invoice and records nothing when the mint answers with a redirect', async () => {
-      fetchMock.mockResolvedValue(new Response(null, { status: 302, headers: { Location: 'https://elsewhere.example.com/' } }))
+      mintHandler = () => new Response(null, { status: 302, headers: { Location: 'https://elsewhere.example.com/' } })
 
       const res = await get(`${API}/callback/alice?amount=21000`)
 
       expect(res.status).toBe(502)
-      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(mintCalls()).toHaveLength(1)
       expect(quoteRows()).toEqual([])
     })
 
@@ -399,7 +436,7 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
     })
 
     it('returns an LNURL error, not a server error, when the mint answers with JSON null', async () => {
-      fetchMock.mockResolvedValue(new Response('null'))
+      mintHandler = () => new Response('null')
       const res = await get(`${API}/callback/alice?amount=21000`)
       expect(res.status).toBe(502)
       expect((await res.json() as any).status).toBe('ERROR')
@@ -422,7 +459,7 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
 
       expect(res.status).toBe(429)
       expect((await res.json() as any).status).toBe('ERROR')
-      expect(fetchMock).not.toHaveBeenCalled()
+      expect(mintCalls()).toEqual([])
     })
 
     it('still issues the 400th invoice of the hour', async () => {
@@ -451,7 +488,7 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
       }
       const res = await get(`${API}/callback/alice?amount=21000`)
       expect(res.status).toBe(429)
-      expect(fetchMock).not.toHaveBeenCalled()
+      expect(mintCalls()).toEqual([])
     })
 
     it('is not blocked by unclaimed invoices that have expired', async () => {
@@ -489,7 +526,7 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
 
         expect(res.status).toBe(429)
         expect(recipientLimiter.limit).toHaveBeenCalledExactlyOnceWith({ key: `${alice.pubkey}:203.0.113.7` })
-        expect(fetchMock).not.toHaveBeenCalled()
+        expect(mintCalls()).toEqual([])
       })
 
       it('issues the invoice when both limits allow it', async () => {
@@ -801,6 +838,181 @@ describe.skipIf(!sqliteAvailable())('Lightning addresses', () => {
 
     it('requires a signature to list quotes', async () => {
       expect((await worker.fetch(new Request(`${API}/quotes`), env(), ctx)).status).toBe(401)
+    })
+  })
+
+  describe('account enforcement status', () => {
+    it.each(['suspended', 'banned'] as const)(
+      'stops resolving /.well-known/lnurlp/:name and /api/lightning/callback/:name when the account is %s',
+      async (status) => {
+        seedWallet(alice.pubkey)
+        accountStatusAnswers(status)
+
+        const lookup = await get('https://divine.video/.well-known/lnurlp/alice')
+        expect(lookup.status).toBe(404)
+        expect(lookup.headers.get('Cache-Control')).toBe('no-store')
+        expect(await lookup.json()).toEqual({ status: 'ERROR', reason: expect.any(String) })
+
+        const callback = await get(`${API}/callback/alice?amount=21000`)
+        expect(callback.status).toBe(404)
+        expect(callback.headers.get('Cache-Control')).toBe('no-store')
+        expect(await callback.json()).toEqual({ status: 'ERROR', reason: expect.any(String) })
+        expect(mintCalls()).toEqual([])
+        expect(quoteRows()).toEqual([])
+      }
+    )
+
+    it('resumes resolving immediately once enforcement is lifted back to active', async () => {
+      seedWallet(alice.pubkey)
+      accountStatusAnswers('suspended')
+      expect((await get('https://divine.video/.well-known/lnurlp/alice')).status).toBe(404)
+
+      accountStatusAnswers('active')
+      const lookup = await get('https://divine.video/.well-known/lnurlp/alice')
+      expect(lookup.status).toBe(200)
+      expect(lookup.headers.get('Cache-Control')).toBe('no-store')
+    })
+
+    it.each([
+      ['Funnelcake returns 500', () => new Response('boom', { status: 500 })],
+      ['Funnelcake is unreachable', () => Promise.reject(new Error('network error'))],
+      ['Funnelcake omits the pubkey', () => new Response(JSON.stringify({ statuses: {} }), { status: 200 })],
+      ['Funnelcake returns an unknown status', () => new Response(JSON.stringify({ statuses: { [alice.pubkey]: 'unknown' } }), { status: 200 })],
+    ])('fails closed on lookup and callback when %s', async (_label, handler) => {
+      seedWallet(alice.pubkey)
+      accountStatusHandler = () => handler()
+
+      const lookup = await get('https://divine.video/.well-known/lnurlp/alice')
+      expect(lookup.status).toBe(404)
+      expect(lookup.headers.get('Cache-Control')).toBe('no-store')
+
+      const callback = await get(`${API}/callback/alice?amount=21000`)
+      expect(callback.status).toBe(404)
+      expect(callback.headers.get('Cache-Control')).toBe('no-store')
+      expect(mintCalls()).toEqual([])
+      expect(quoteRows()).toEqual([])
+    })
+
+    it.each([
+      ['ACCOUNT_STATUS_BATCH_TOKEN is unset', { ACCOUNT_STATUS_BATCH_TOKEN: undefined }],
+      ['ACCOUNT_STATUS_BATCH_URL is unset', { ACCOUNT_STATUS_BATCH_URL: undefined }],
+      ['ACCOUNT_STATUS_BATCH_URL is not https', { ACCOUNT_STATUS_BATCH_URL: 'http://relay.divine.video/api/admin/users/status' }],
+    ])('fails closed without calling Funnelcake when %s', async (_label, overrides) => {
+      seedWallet(alice.pubkey)
+      expect((await get('https://divine.video/.well-known/lnurlp/alice', overrides as Env)).status).toBe(404)
+      expect((await get(`${API}/callback/alice?amount=21000`, overrides as Env)).status).toBe(404)
+      const put = await signed(alice, 'PUT', `${API}/wallet`, { mint_url: MINT, wallet_pubkey: WALLET_KEY }, { e: overrides as Env })
+      expect(put.status).toBe(503)
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it('does not call Funnelcake for unknown names or accounts without a wallet', async () => {
+      expect((await get('https://divine.video/.well-known/lnurlp/nobody')).status).toBe(404)
+      expect((await get('https://divine.video/.well-known/lnurlp/alice')).status).toBe(404)
+      expect((await get(`${API}/callback/alice?amount=21000`)).status).toBe(404)
+      expect(statusCalls()).toEqual([])
+    })
+
+    it('returns 404 (not 429) on callback for a restricted account even when quote caps or recipient limits are hit', async () => {
+      seedWallet(alice.pubkey)
+      const now = Math.floor(Date.now() / 1000)
+      for (let i = 0; i < 500; i++) {
+        seedQuote({ quoteId: `open-${i}`, pubkey: alice.pubkey, createdAt: now - 7200, expiresAt: now + 600 })
+      }
+      accountStatusAnswers('banned')
+      const recipientLimiter = { limit: vi.fn().mockResolvedValue({ success: false }) }
+
+      const res = await get(`${API}/callback/alice?amount=21000`, {
+        LIGHTNING_CALLBACK_RECIPIENT_LIMITER: recipientLimiter,
+      })
+
+      expect(res.status).toBe(404)
+      expect(recipientLimiter.limit).not.toHaveBeenCalled()
+      expect(mintCalls()).toEqual([])
+    })
+
+    it('returns 400 on invalid callback amount without calling Funnelcake for a restricted account', async () => {
+      seedWallet(alice.pubkey)
+      accountStatusAnswers('banned')
+      const res = await get(`${API}/callback/alice?amount=21500`)
+      expect(res.status).toBe(400)
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it.each(['suspended', 'banned'] as const)(
+      'refuses PUT /api/lightning/wallet with 403 account_restricted when the account is %s',
+      async (status) => {
+        accountStatusAnswers(status)
+        const res = await signed(alice, 'PUT', `${API}/wallet`, { mint_url: MINT, wallet_pubkey: WALLET_KEY })
+        expect(res.status).toBe(403)
+        expect(await res.json()).toMatchObject({ ok: false, code: 'account_restricted' })
+        expect(sqlite.prepare('SELECT COUNT(*) AS n FROM lightning_wallets').get()).toEqual({ n: 0 })
+      }
+    )
+
+    it('leaves an existing wallet registration untouched when a restricted account calls PUT /api/lightning/wallet', async () => {
+      seedWallet(alice.pubkey, WALLET_KEY)
+      accountStatusAnswers('suspended')
+      const res = await signed(alice, 'PUT', `${API}/wallet`, { mint_url: MINT, wallet_pubkey: OTHER_WALLET_KEY })
+      expect(res.status).toBe(403)
+      expect(await res.json()).toMatchObject({ ok: false, code: 'account_restricted' })
+      expect(sqlite.prepare('SELECT wallet_pubkey FROM lightning_wallets WHERE pubkey = ?').get(alice.pubkey))
+        .toEqual({ wallet_pubkey: WALLET_KEY })
+    })
+
+    it('refuses PUT /api/lightning/wallet with 503 account_status_unavailable when Funnelcake fails', async () => {
+      accountStatusHandler = () => new Response('down', { status: 503 })
+      const res = await signed(alice, 'PUT', `${API}/wallet`, { mint_url: MINT, wallet_pubkey: WALLET_KEY })
+      expect(res.status).toBe(503)
+      expect(await res.json()).toMatchObject({ ok: false, code: 'account_status_unavailable' })
+      expect(sqlite.prepare('SELECT COUNT(*) AS n FROM lightning_wallets').get()).toEqual({ n: 0 })
+    })
+
+    it('checks enforcement status only once on a successful PUT /api/lightning/wallet', async () => {
+      const res = await signed(alice, 'PUT', `${API}/wallet`, { mint_url: MINT, wallet_pubkey: WALLET_KEY })
+      expect(res.status).toBe(200)
+      expect((await res.json() as any).lightning_address).toBe('alice@divine.video')
+      expect(statusCalls()).toHaveLength(1)
+    })
+
+    it.each([
+      ['suspended', () => accountStatusAnswers('suspended'), {}],
+      ['banned', () => accountStatusAnswers('banned'), {}],
+      ['Funnelcake is down', () => { accountStatusHandler = () => new Response('down', { status: 503 }) }, {}],
+      ['status token is unset', () => {}, { ACCOUNT_STATUS_BATCH_TOKEN: undefined }],
+      ['mint is no longer allowed', () => {}, { LIGHTNING_ALLOWED_MINTS: 'https://other.example.com' }],
+    ])('still returns the registered wallet on GET /api/lightning/wallet with lightning_address: null when %s', async (_label, setup, overrides) => {
+      seedWallet(alice.pubkey)
+      setup()
+      const res = await signed(alice, 'GET', `${API}/wallet`, undefined, { e: overrides as Env })
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({
+        ok: true,
+        wallet: { mint_url: MINT, wallet_pubkey: WALLET_KEY, updated_at: 100 },
+        lightning_address: null,
+      })
+    })
+
+    it('keeps DELETE /wallet, GET /quotes, and POST /quotes/collected unrestricted without calling Funnelcake', async () => {
+      seedWallet(alice.pubkey)
+      seedQuote({ quoteId: 'pending-withdrawal', pubkey: alice.pubkey })
+      accountStatusHandler = () => Promise.reject(new Error('should not be called'))
+
+      const listed = await signed(alice, 'GET', `${API}/quotes`, undefined, { e: { ACCOUNT_STATUS_BATCH_TOKEN: undefined } })
+      expect(listed.status).toBe(200)
+      expect(((await listed.json()) as any).quotes.map((q: any) => q.quote_id)).toEqual(['pending-withdrawal'])
+
+      const collected = await signed(alice, 'POST', `${API}/quotes/collected`, {
+        quotes: [{ mint_url: MINT, quote_id: 'pending-withdrawal' }],
+      }, { e: { ACCOUNT_STATUS_BATCH_TOKEN: undefined } })
+      expect(collected.status).toBe(200)
+      expect(await collected.json()).toEqual({ ok: true, updated: 1 })
+
+      const removed = await signed(alice, 'DELETE', `${API}/wallet`, undefined, { e: { ACCOUNT_STATUS_BATCH_TOKEN: undefined } })
+      expect(removed.status).toBe(200)
+      expect(await removed.json()).toEqual({ ok: true, removed: true })
+
+      expect(statusCalls()).toEqual([])
     })
   })
 
