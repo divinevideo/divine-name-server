@@ -38,6 +38,7 @@ export async function listReservedWordsForMatch(db: D1Database): Promise<ListedT
     word: row.word,
     rules: rulesOf(row),
     judgeEmbeddings: judgesEmbeddings(row.word, row.category),
+    category: row.category,
   }))
 }
 

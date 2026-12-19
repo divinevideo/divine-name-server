@@ -65,6 +65,18 @@ export function judgesEmbeddings(word: string, category: string | null | undefin
   return !SCOPE_ONLY_CATEGORIES.has(category.trim().toLowerCase())
 }
 
+/**
+ * The category label a refusal reports, or null when the row has none.
+ *
+ * Categories are free text a moderator typed — production holds `Foul Language `
+ * with a trailing space — so the label is trimmed before it is reported, and an
+ * empty one is reported as unknown rather than as an empty string.
+ */
+export function reportedCategory(category: string | null | undefined): string | null {
+  const trimmed = category?.trim()
+  return trimmed ? trimmed : null
+}
+
 /** Characters the namespace allows between parts of a name. */
 const SEPARATORS = '[-_.]*'
 
@@ -322,6 +334,8 @@ export interface ListedTerm {
   word: string
   rules: TermRules
   judgeEmbeddings: boolean
+  /** The moderator-entered category exactly as the list stores it. */
+  category: string
   compiled?: RegExp
 }
 
