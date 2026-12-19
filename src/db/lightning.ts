@@ -35,13 +35,14 @@ export async function getLightningWallet(db: D1Database, pubkey: string): Promis
 
 /**
  * Create or replace an account's registration, keeping its original `created_at`,
- * only while the referenced username row is still active for this pubkey.
+ * only while the referenced username row is still active for this pubkey and
+ * the account is not marked as a minor (enforced by migration 0020).
  *
- * Returns null if the username was released, revoked, or reassigned concurrently
- * (for example while an upstream account-status check was in flight), so a write
- * that lands after the username stops being active cannot recreate the
- * registration. It does not cover a write that lands between the legacy
- * `POST /api/username/release` removing Lightning data and burning the name.
+ * Returns null if the account is marked or the username was released, revoked,
+ * or reassigned concurrently (for example while an upstream account-status check
+ * was in flight), so a late write cannot recreate the registration. It does not
+ * cover a write that lands between the legacy `POST /api/username/release`
+ * removing Lightning data and burning the name.
  */
 export async function upsertLightningWalletForActiveUsername(
   db: D1Database,
@@ -131,6 +132,7 @@ export async function insertMintQuoteForActiveRegistration(
 ): Promise<boolean> {
   // Resolve and store in one write, rather than leaving a gap after a re-read.
   // Account deletion can remove the registration while the mint is answering.
+  // Migration 0020 also prevents insertion for a marked account.
   const result = await db.prepare(
     `INSERT INTO lightning_mint_quotes
        (mint_url, quote_id, pubkey, wallet_pubkey, amount_sats, comment, created_at, expires_at)
