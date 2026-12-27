@@ -65,15 +65,14 @@ refuse the ambiguous name. Failed judgments are never cached. Invalid configured
 budgets permit no new calls. A timeout is not retried or refunded; the binding
 does not expose a documented cancellation option.
 
-Public `/check` and normal reservation resolution use the same judgment and
-cache, with no per-IP judgment allowance. Every complete verdict is cached by
-canonical name, blocklist version and model/question/threshold policy. A blocklist
-edit invalidates old verdicts. Existing unrelated request protections remain.
+Public `/check` and `/claim` use the same judgment and cache, with no per-IP
+judgment allowance. Every complete verdict is cached by canonical name,
+blocklist version and model/question/threshold policy. A blocklist edit
+invalidates old verdicts. Existing unrelated request protections remain.
 
-The invite-reservation path retains its existing no-spend behavior pending a
-separate route decision. It can reuse a cached verdict but refuses an uncached
-ambiguous name when the second layer is configured. This change does not add a
-faucet validation or redemption route.
+The legacy public reservation and invite-reservation routes were removed once
+general signup opened; username judgment now applies to availability checks
+and authenticated username claims.
 
 ## Retained scores and aggregate readout
 

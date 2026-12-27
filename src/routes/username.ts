@@ -75,7 +75,7 @@ username.get('/check/:name', async (c) => {
     // me" from "taken by someone else".
     const heldByOwner = existing?.status === 'active' && !!existing.pubkey
     if (!heldByOwner) {
-      // Availability and reservation share the versioned verdict cache and
+      // Availability and claim share the versioned verdict cache and
       // the database's global judgment-call budget, not a per-IP allowance.
       const block = await resolveUsernameBlock(c.env.DB, usernameData.canonical, c.env)
       if (block.kind === 'reserved') {
@@ -101,17 +101,6 @@ username.get('/check/:name', async (c) => {
     }
 
     if (existing) {
-      // Expired pending-confirmation reservations are treated as available
-      const now = Math.floor(Date.now() / 1000)
-      if (existing.status === 'pending-confirmation' && existing.reservation_expires_at && existing.reservation_expires_at < now) {
-        return c.json({
-          ok: true,
-          available: true,
-          name: usernameData.display,
-          canonical: usernameData.canonical
-        }, 200, { 'Access-Control-Allow-Origin': '*' })
-      }
-
       if (existing.status === 'pending-release' || existing.status === 'held') {
         return c.json({
           ok: true,

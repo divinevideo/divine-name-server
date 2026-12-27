@@ -76,13 +76,29 @@ export function landingPage(): string {
   });
 
   async function checkName(name) {
+    if (name === '.' || name === '..') {
+      spinner.classList.add('hidden');
+      checkResult.innerHTML =
+        '<div class="flex items-center gap-2 text-red-400 fade-in py-2">' +
+          '<svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">' +
+            '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>' +
+          '</svg>' +
+          '<span><strong>' + escapeHtml(name) + '</strong> &mdash; is unavailable</span>' +
+        '</div>';
+      return;
+    }
+
     try {
       const res = await fetch('/api/username/check/' + encodeURIComponent(name));
-      const data = await res.json();
+      const data = res.ok ? await res.json() : null;
+
+      // If user typed something else while we were fetching, ignore stale response
+      if (nameInput.value.trim() !== name) return;
       spinner.classList.add('hidden');
 
-      // If user typed something else while we were fetching, ignore
-      if (nameInput.value.trim() !== name) return;
+      if (!res.ok || !data || data.ok !== true) {
+        throw new Error('Check failed');
+      }
 
       if (data.available) {
         checkResult.innerHTML =
@@ -103,6 +119,7 @@ export function landingPage(): string {
           '</div>';
       }
     } catch (err) {
+      if (nameInput.value.trim() !== name) return;
       spinner.classList.add('hidden');
       checkResult.innerHTML =
         '<div class="text-red-400 py-2 fade-in">Error checking name. Please try again.</div>';
@@ -110,9 +127,12 @@ export function landingPage(): string {
   }
 
   function escapeHtml(s) {
-    var d = document.createElement('div');
-    d.textContent = s;
-    return d.innerHTML;
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#039;');
   }
 })();
 </script>`

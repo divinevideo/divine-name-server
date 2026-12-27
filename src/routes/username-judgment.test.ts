@@ -1,4 +1,4 @@
-// ABOUTME: Public availability judgments use the same cached verdict as reservation.
+// ABOUTME: Public availability judgments use the same cached verdict as claiming.
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Hono } from 'hono'
 import username from './username'
@@ -11,7 +11,7 @@ const handles: ReturnType<typeof createSqliteD1>[] = []
 afterEach(() => { for (const { sqlite } of handles.splice(0)) sqlite.close() })
 
 describe.skipIf(!sqliteAvailable())('public availability judgments', () => {
-  it.each([0.1, 0.9])('judges and caches score %s across availability and reservation resolution', async (noul) => {
+  it.each([0.1, 0.9])('judges and caches score %s across availability and claim block resolution', async (noul) => {
     const handle = createSqliteD1(); handles.push(handle)
     handle.sqlite.exec('DELETE FROM reserved_words')
     handle.sqlite.prepare("INSERT INTO reserved_words (word, category, created_at, match_scope) VALUES ('zxqword', 'slur', 1, 'token')").run()

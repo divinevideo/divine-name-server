@@ -19,11 +19,9 @@ vi.mock('../utils/fastly-sync', async (importOriginal) => ({
   deleteUsernameFromFastly: vi.fn().mockResolvedValue({ success: true }),
 }))
 
-// Mock D1 database with support for reservations and spent Cashu proofs
+// Mock D1 database for username route tests
 function createMockDB(initialUsernames: any[] = []) {
   const mockUsernames: any[] = [...initialUsernames]
-  const mockReservationTokens: any[] = []
-  const mockSpentProofs: Set<string> = new Set()
 
   return {
     prepare: (sql: string) => {
@@ -35,25 +33,6 @@ function createMockDB(initialUsernames: any[] = []) {
             first: async () => {
               if (sql.includes('FROM username_release_attempts')) {
                 return null
-              }
-              // Spent Cashu proof lookup
-              if (sql.includes('FROM spent_cashu_proofs WHERE proof_secret = ?')) {
-                const secret = boundParams[0]
-                return mockSpentProofs.has(secret) ? { proof_secret: secret } : null
-              }
-
-              // Token lookup in reservation_tokens
-              if (sql.includes('FROM reservation_tokens WHERE token = ?')) {
-                const token = boundParams[0]
-                return mockReservationTokens.find(t => t.token === token) || null
-              }
-
-              // Rate limit count: reservations by email since timestamp
-              if (sql.includes('COUNT(*)') && sql.includes('reservation_tokens') && sql.includes('email = ?')) {
-                const email = boundParams[0]
-                const since = boundParams[1]
-                const count = mockReservationTokens.filter(t => t.email === email && t.created_at > since).length
-                return { count }
               }
 
               // Count query for search
@@ -87,78 +66,6 @@ function createMockDB(initialUsernames: any[] = []) {
               return { results: [] }
             },
             run: async () => {
-              // Handle reservation_tokens INSERT
-              if (sql.includes('INSERT INTO reservation_tokens')) {
-                const token = boundParams[0]
-                const usernameCanonical = boundParams[1]
-                const email = boundParams[2]
-                const createdAt = boundParams[3]
-                const expiresAt = boundParams[4]
-                mockReservationTokens.push({
-                  id: mockReservationTokens.length + 1,
-                  token,
-                  username_canonical: usernameCanonical,
-                  email,
-                  created_at: createdAt,
-                  confirmed_at: null,
-                  expires_at: expiresAt
-                })
-                return { success: true, meta: { changes: 1 } }
-              }
-
-              // Handle reservation_tokens UPDATE (confirm)
-              if (sql.includes('UPDATE reservation_tokens SET confirmed_at')) {
-                const confirmedAt = boundParams[0]
-                const token = boundParams[1]
-                const tokenRecord = mockReservationTokens.find(t => t.token === token)
-                if (tokenRecord) {
-                  tokenRecord.confirmed_at = confirmedAt
-                }
-                return { success: true, meta: { changes: 1 } }
-              }
-
-              // Handle username INSERT with pending-confirmation
-              if (sql.includes("'pending-confirmation'") || sql.includes('pending-confirmation')) {
-                const canonical = boundParams[2]
-                const email = boundParams[3]
-                const token = boundParams[4]
-                const expiresAt = boundParams[5]
-                const existing = mockUsernames.findIndex(u => u.username_canonical === canonical)
-                if (existing >= 0) {
-                  mockUsernames[existing] = {
-                    ...mockUsernames[existing],
-                    status: 'pending-confirmation',
-                    reservation_email: email,
-                    confirmation_token: token,
-                    reservation_expires_at: expiresAt,
-                    updated_at: Math.floor(Date.now() / 1000)
-                  }
-                } else {
-                  mockUsernames.push({
-                    id: mockUsernames.length + 1,
-                    name: canonical,
-                    username_display: boundParams[1],
-                    username_canonical: canonical,
-                    pubkey: null,
-                    relays: null,
-                    status: 'pending-confirmation',
-                    recyclable: 1,
-                    created_at: Math.floor(Date.now() / 1000),
-                    updated_at: Math.floor(Date.now() / 1000),
-                    claimed_at: null,
-                    revoked_at: null,
-                    reserved_reason: null,
-                    admin_notes: null,
-                    email: null,
-                    reservation_email: email,
-                    confirmation_token: token,
-                    reservation_expires_at: expiresAt,
-                    subscription_expires_at: null
-                  })
-                }
-                return { success: true, meta: { changes: 1 } }
-              }
-
               // Handle active username revocation by pubkey
               if (sql.includes("SET status = 'revoked'") && (sql.includes('pubkey = ?') || sql.includes('LOWER(pubkey) = LOWER(?)'))) {
                 const pubkey = boundParams[2]
@@ -168,19 +75,6 @@ function createMockDB(initialUsernames: any[] = []) {
                     record.revoked_at = boundParams[0]
                     record.updated_at = boundParams[1]
                   }
-                }
-                return { success: true, meta: { changes: 1 } }
-              }
-
-              // Handle username UPDATE to reserved (confirmation)
-              if (sql.includes("SET status = 'reserved'") && sql.includes('pending-confirmation')) {
-                const subscriptionExpiresAt = boundParams[0]
-                const canonical = boundParams[2]
-                const record = mockUsernames.find(u => u.username_canonical === canonical)
-                if (record) {
-                  record.status = 'reserved'
-                  record.confirmation_token = null
-                  record.subscription_expires_at = subscriptionExpiresAt
                 }
                 return { success: true, meta: { changes: 1 } }
               }
@@ -288,8 +182,7 @@ function createMockDB(initialUsernames: any[] = []) {
     batch: async (statements: Array<{ run: () => Promise<any> }>) => Promise.all(statements.map(statement => statement.run())),
     // Expose internals for test assertions
     _mockUsernames: mockUsernames,
-    _mockReservationTokens: mockReservationTokens
-  } as unknown as D1Database & { _mockUsernames: any[]; _mockReservationTokens: any[] }
+  } as unknown as D1Database & { _mockUsernames: any[] }
 }
 
 describe('Username Claiming - Case Insensitive', () => {
@@ -896,6 +789,33 @@ describe('Retired Public Name Reservation Routes', () => {
       expect(res.status).toBe(409)
       const json = await res.json() as any
       expect(json.error).toContain('pending email confirmation')
+    })
+
+    it('should report pending-confirmation usernames as unavailable in /check even when reservation_expires_at is in the past', async () => {
+      const pastExpiry = Math.floor(Date.now() / 1000) - 86400
+      const app = createTestApp()
+      const db = createMockDB([{
+        id: 1, name: 'alice', username_display: 'alice', username_canonical: 'alice',
+        pubkey: null, status: 'pending-confirmation', reservation_expires_at: pastExpiry
+      }])
+
+      const checkRes = await app.fetch(new Request('http://localhost/api/username/check/alice'), { DB: db }, mockEnv)
+      expect(checkRes.status).toBe(200)
+      const checkJson = await checkRes.json() as any
+      expect(checkJson.ok).toBe(true)
+      expect(checkJson.available).toBe(false)
+      expect(checkJson.status).toBe('pending-confirmation')
+      expect(checkJson.code).toBe('pending_confirmation')
+
+      const claimRes = await app.fetch(new Request('http://localhost/api/username/claim', {
+        method: 'POST',
+        headers: {
+          'Authorization': 'Nostr base64...',
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ name: 'alice' })
+      }), { DB: db }, mockEnv)
+      expect(claimRes.status).toBe(409)
     })
   })
 })

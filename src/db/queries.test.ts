@@ -667,7 +667,7 @@ function createStatefulMockDB(initialRecords: Partial<Username>[] = []) {
                 return { success: true, meta: { changes: 1 } }
               }
 
-              // INSERT ... ON CONFLICT DO UPDATE (claimUsername / assignUsername / reserveUsername / createReservation)
+              // INSERT ... ON CONFLICT DO UPDATE (claimUsername / assignUsername / reserveUsername)
               if (sql.includes('INSERT INTO usernames') && sql.includes('ON CONFLICT')) {
                 const canonical = boundParams[2]
                 const existing = records.find(r => r.username_canonical === canonical)

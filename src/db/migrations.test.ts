@@ -14,13 +14,9 @@ import {
 const RELEASE_MIGRATION = '0012_add_release_attempts'
 
 describe.skipIf(!sqliteAvailable())('migration chain', () => {
-  it('applies cleanly, drops retired reservation tables, and leaves exactly one owned-name guard', () => {
+  it('applies cleanly and leaves exactly one owned-name guard', () => {
     const { sqlite } = createSqliteD1()
     expect(pubkeyIndexNames(sqlite)).toEqual(['idx_usernames_pubkey_owned'])
-    const retiredTables = sqlite
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('spent_cashu_proofs', 'reservation_tokens')")
-      .all()
-    expect(retiredTables).toEqual([])
   })
 
   it('keeps a uniqueness guard when legacy rows collide only by pubkey case', () => {
