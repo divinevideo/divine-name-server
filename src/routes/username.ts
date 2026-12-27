@@ -1,6 +1,6 @@
-// ABOUTME: Username API endpoints for claiming, checking, looking up, and reserving usernames
-// ABOUTME: Public endpoints: GET /check/:name, GET /lookup/:name, GET /by-pubkey/:pubkey, POST /reserve, GET /confirm
-// ABOUTME: Authenticated: POST /claim, POST /release (NIP-98 auth - works for both custodial and non-custodial users)
+// ABOUTME: Username API endpoints for claiming, checking, looking up, and releasing usernames
+// ABOUTME: Public endpoints: GET /check/:name, GET /lookup/:name, GET /by-pubkey/:pubkey
+// ABOUTME: Authenticated: POST /claim, POST /release* (NIP-98 auth - works for both custodial and non-custodial users)
 
 import { Hono, type Context } from 'hono'
 import { cors } from 'hono/cors'
@@ -11,12 +11,6 @@ import {
   getUsernameByPubkey,
   claimUsername,
   revokeUsernameByPubkey,
-  countRecentReservationsByEmail,
-  createReservation,
-  getReservationByToken,
-  confirmReservation,
-  findSpentProofs,
-  storeSpentProofs,
   enqueueFastlySyncTask,
   getLatestReleaseAttemptByPubkey,
   getReleaseAttemptById,
@@ -25,16 +19,6 @@ import {
 } from '../db/queries'
 import { removeLightningDataForDeletedAccount } from '../db/lightning'
 import { syncAndVerifyUsername, deleteUsernameFromFastly, parseRelayHints } from '../utils/fastly-sync'
-import { sendReservationConfirmationEmail } from '../utils/email'
-import {
-  parseCashuToken,
-  validateMintAllowlist,
-  sumProofAmounts,
-  getProofSecrets,
-  hashCashuToken,
-  CashuValidationError
-} from '../utils/cashu'
-import { getRegistrationPrice } from '../utils/pricing'
 import { reconcileUsernameFastly } from '../utils/username-fastly-reconcile'
 import { resolveUsernameBlock, type BlockEnv } from '../utils/name-block'
 
@@ -42,10 +26,6 @@ type Bindings = {
   DB: D1Database
   FASTLY_API_TOKEN?: string
   FASTLY_STORE_ID?: string
-  SENDGRID_API_KEY?: string
-  ALLOWED_MINTS?: string
-  NAME_PRICE_JSON?: string
-  INVITE_FAUCET_URL?: string
 } & BlockEnv
 
 const username = new Hono<{ Bindings: Bindings }>()
@@ -283,258 +263,6 @@ username.get('/by-pubkey/:pubkey', async (c) => {
   } catch (error) {
     console.error('By-pubkey error:', error)
     return c.json({ ok: false, error: 'Internal server error' }, 500)
-  }
-})
-
-// Public endpoint: reserve a username with email confirmation (no Nostr auth required)
-// Requires either a Cashu payment token or a valid invite code to prevent bot spam
-// Rate limited to 5 reservations per email per hour
-username.post('/reserve', async (c) => {
-  try {
-    const body = await c.req.json() as {
-      name?: string
-      email?: string
-      cashu_token?: string
-      invite_code?: string
-    }
-    const { name, email, cashu_token, invite_code } = body
-
-    if (!name || typeof name !== 'string') {
-      return c.json({ ok: false, error: 'name is required' }, 400, { 'Access-Control-Allow-Origin': '*' })
-    }
-    if (!email || typeof email !== 'string') {
-      return c.json({ ok: false, error: 'email is required' }, 400, { 'Access-Control-Allow-Origin': '*' })
-    }
-
-    // Basic email format validation
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      return c.json({ ok: false, error: 'Invalid email address' }, 400, { 'Access-Control-Allow-Origin': '*' })
-    }
-
-    // Validate username format
-    let usernameData: { display: string; canonical: string }
-    try {
-      usernameData = validateUsername(name)
-    } catch (error) {
-      if (error instanceof UsernameValidationError) {
-        return c.json({ ok: false, error: error.message }, 400, { 'Access-Control-Allow-Origin': '*' })
-      }
-      throw error
-    }
-
-    const { display: nameDisplay, canonical: nameCanonical } = usernameData
-
-    // Check if name is already taken
-    const existing = await getUsernameByName(c.env.DB, nameCanonical)
-    if (existing) {
-      const now = Math.floor(Date.now() / 1000)
-      const isExpiredPending = existing.status === 'pending-confirmation'
-        && existing.reservation_expires_at !== null
-        && existing.reservation_expires_at < now
-
-      if (!isExpiredPending) {
-        if (existing.status === 'active') {
-          return c.json({ ok: false, error: 'Username is already taken' }, 409, { 'Access-Control-Allow-Origin': '*' })
-        }
-        if (existing.status === 'reserved') {
-          return c.json({ ok: false, error: 'Username is already reserved' }, 409, { 'Access-Control-Allow-Origin': '*' })
-        }
-        if (existing.status === 'burned') {
-          return c.json({ ok: false, error: 'Username is permanently unavailable' }, 403, { 'Access-Control-Allow-Origin': '*' })
-        }
-        if (existing.status === 'pending-confirmation') {
-          return c.json({ ok: false, error: 'Username is pending email confirmation' }, 409, { 'Access-Control-Allow-Origin': '*' })
-        }
-        if (existing.status !== 'revoked') {
-          return c.json({ ok: false, error: 'Username is unavailable' }, 409, { 'Access-Control-Allow-Origin': '*' })
-        }
-      }
-      // Expired pending-confirmation or revoked: allow re-reservation
-    }
-
-    // Rate limit: max 5 reservations per email per hour
-    const oneHourAgo = Math.floor(Date.now() / 1000) - 3600
-    const recentCount = await countRecentReservationsByEmail(c.env.DB, email, oneHourAgo)
-    if (recentCount >= 5) {
-      return c.json({ ok: false, error: 'Too many reservation attempts. Please try again later.' }, 429, { 'Access-Control-Allow-Origin': '*' })
-    }
-
-    // Require payment or invite code
-    if (!cashu_token && !invite_code) {
-      return c.json({ ok: false, error: 'Payment or invite code required' }, 403, { 'Access-Control-Allow-Origin': '*' })
-    }
-
-    // Invite redemption is one-way. Screen invite requests without judgment
-    // before consuming the code; only a validated Cashu payment can spend a
-    // paid judgment call from this public endpoint.
-    let reservedBlock: Awaited<ReturnType<typeof resolveUsernameBlock>> | null = null
-    if (invite_code) {
-      reservedBlock = await resolveUsernameBlock(c.env.DB, nameCanonical, c.env, undefined, false)
-      if (reservedBlock.kind === 'reserved') {
-        return c.json({ ok: false, error: 'Username is reserved' }, 403, { 'Access-Control-Allow-Origin': '*' })
-      }
-      if (reservedBlock.kind === 'unavailable') {
-        return c.json({ ok: false, error: 'Username cannot be checked right now', code: 'unavailable' }, 503, { 'Access-Control-Allow-Origin': '*' })
-      }
-    }
-
-    let cashuProofData: Array<{ secret: string; amount: number }> | null = null
-    let cashuTokenHash: string | null = null
-
-    if (cashu_token) {
-      // Parse and validate Cashu token format
-      let parsed
-      try {
-        parsed = parseCashuToken(cashu_token)
-      } catch (err) {
-        if (err instanceof CashuValidationError) {
-          return c.json({ ok: false, error: err.message }, 400, { 'Access-Control-Allow-Origin': '*' })
-        }
-        throw err
-      }
-
-      // Validate mint is in the allowlist
-      const allowedMints = (c.env.ALLOWED_MINTS || '')
-        .split(',')
-        .map(m => m.trim())
-        .filter(Boolean)
-      try {
-        validateMintAllowlist(parsed.tokens, allowedMints)
-      } catch (err) {
-        if (err instanceof CashuValidationError) {
-          return c.json({ ok: false, error: err.message }, 403, { 'Access-Control-Allow-Origin': '*' })
-        }
-        throw err
-      }
-
-      // Validate total amount meets tiered price based on name length/premium status
-      const totalAmount = sumProofAmounts(parsed.tokens)
-      const minPrice = getRegistrationPrice(nameCanonical, c.env.NAME_PRICE_JSON)
-      if (totalAmount < minPrice) {
-        return c.json({
-          ok: false,
-          error: `Insufficient payment: ${totalAmount} sats provided, ${minPrice} sats required`
-        }, 402, { 'Access-Control-Allow-Origin': '*' })
-      }
-
-      // Check for replayed proofs
-      const secrets = getProofSecrets(parsed.tokens)
-      const spentSecrets = await findSpentProofs(c.env.DB, secrets)
-      if (spentSecrets.length > 0) {
-        return c.json({ ok: false, error: 'Cashu proof has already been used' }, 409, { 'Access-Control-Allow-Origin': '*' })
-      }
-
-      cashuTokenHash = await hashCashuToken(cashu_token)
-      cashuProofData = parsed.tokens.flatMap(t =>
-        t.proofs.map(p => ({ secret: p.secret, amount: p.amount }))
-      )
-
-    } else if (invite_code) {
-      if (!c.env.INVITE_FAUCET_URL) {
-        return c.json({ ok: false, error: 'Invite code redemption not configured' }, 500, { 'Access-Control-Allow-Origin': '*' })
-      }
-
-      // Redeem invite code via the faucet service
-      const faucetRes = await fetch(`${c.env.INVITE_FAUCET_URL}/api/invite/redeem`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: invite_code })
-      })
-
-      if (!faucetRes.ok) {
-        return c.json({ ok: false, error: 'Invalid invite code' }, 403, { 'Access-Control-Allow-Origin': '*' })
-      }
-    }
-
-    if (cashu_token) {
-      reservedBlock = await resolveUsernameBlock(c.env.DB, nameCanonical, c.env)
-      if (reservedBlock.kind === 'reserved') {
-        return c.json({ ok: false, error: 'Username is reserved' }, 403, { 'Access-Control-Allow-Origin': '*' })
-      }
-      if (reservedBlock.kind === 'unavailable') {
-        return c.json({ ok: false, error: 'Username cannot be checked right now', code: 'unavailable' }, 503, { 'Access-Control-Allow-Origin': '*' })
-      }
-    }
-
-    // Consume validated proofs only after the block check succeeds.
-    if (cashuProofData && cashuTokenHash) {
-      const committed = await storeSpentProofs(c.env.DB, cashuProofData, cashuTokenHash, nameCanonical)
-      if (!committed) {
-        return c.json({ ok: false, error: 'Cashu proof has already been used' }, 409, { 'Access-Control-Allow-Origin': '*' })
-      }
-    }
-
-    // Generate confirmation token and set expiry (48 hours)
-    const token = crypto.randomUUID()
-    const expiresAt = Math.floor(Date.now() / 1000) + (48 * 60 * 60)
-
-    // Persist reservation
-    await createReservation(c.env.DB, nameDisplay, nameCanonical, email, token, expiresAt)
-
-    // Send confirmation email (if API key configured)
-    if (c.env.SENDGRID_API_KEY) {
-      const confirmationUrl = `https://names.divine.video/confirm?token=${token}`
-      c.executionCtx.waitUntil(
-        sendReservationConfirmationEmail(c.env.SENDGRID_API_KEY, email, nameDisplay, confirmationUrl)
-          .catch(err => console.error('Failed to send confirmation email:', err))
-      )
-    } else {
-      console.warn('SENDGRID_API_KEY not set - skipping confirmation email')
-    }
-
-    return c.json({
-      ok: true,
-      message: 'Reservation created. Check your email to confirm.',
-      name: nameDisplay,
-      canonical: nameCanonical
-    }, 200, { 'Access-Control-Allow-Origin': '*' })
-
-  } catch (error) {
-    console.error('Reserve error:', error)
-    return c.json({ ok: false, error: 'Internal server error' }, 500, { 'Access-Control-Allow-Origin': '*' })
-  }
-})
-
-// Public endpoint: confirm a username reservation via email token
-// Linked from the confirmation email sent by /reserve
-username.get('/confirm', async (c) => {
-  try {
-    const token = c.req.query('token')
-
-    if (!token) {
-      return c.json({ ok: false, error: 'token is required' }, 400, { 'Access-Control-Allow-Origin': '*' })
-    }
-
-    const reservation = await getReservationByToken(c.env.DB, token)
-
-    if (!reservation) {
-      return c.json({ ok: false, error: 'Invalid or expired confirmation token' }, 404, { 'Access-Control-Allow-Origin': '*' })
-    }
-
-    if (reservation.confirmed_at !== null) {
-      return c.json({ ok: false, error: 'This token has already been used' }, 409, { 'Access-Control-Allow-Origin': '*' })
-    }
-
-    const now = Math.floor(Date.now() / 1000)
-    if (reservation.expires_at < now) {
-      return c.json({ ok: false, error: 'Confirmation token has expired' }, 410, { 'Access-Control-Allow-Origin': '*' })
-    }
-
-    // Subscription expires 1 year from confirmation
-    const subscriptionExpiresAt = now + (365 * 24 * 60 * 60)
-
-    await confirmReservation(c.env.DB, token, reservation.username_canonical, subscriptionExpiresAt)
-
-    return c.json({
-      ok: true,
-      message: 'Username reserved successfully.',
-      canonical: reservation.username_canonical,
-      subscription_expires_at: subscriptionExpiresAt
-    }, 200, { 'Access-Control-Allow-Origin': '*' })
-
-  } catch (error) {
-    console.error('Confirm error:', error)
-    return c.json({ ok: false, error: 'Internal server error' }, 500, { 'Access-Control-Allow-Origin': '*' })
   }
 })
 

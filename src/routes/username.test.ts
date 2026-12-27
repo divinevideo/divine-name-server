@@ -11,11 +11,6 @@ vi.mock('../middleware/nip98', () => ({
   verifyNip98Event: vi.fn()
 }))
 
-// Mock email utility to avoid real SendGrid calls in tests
-vi.mock('../utils/email', () => ({
-  sendReservationConfirmationEmail: vi.fn().mockResolvedValue(undefined)
-}))
-
 // Mock Fastly sync utilities
 vi.mock('../utils/fastly-sync', async (importOriginal) => ({
   ...await importOriginal<typeof import('../utils/fastly-sync')>(),
@@ -836,358 +831,39 @@ describe('Public Username Endpoints', () => {
   })
 })
 
-describe('Public Name Reservation', () => {
+describe('Retired Public Name Reservation Routes', () => {
   function createTestApp() {
-    const app = new Hono<{ Bindings: { DB: D1Database; SENDGRID_API_KEY?: string; ALLOWED_MINTS?: string; NAME_PRICE_JSON?: string; INVITE_FAUCET_URL?: string } }>()
+    const app = new Hono<{ Bindings: { DB: D1Database } }>()
     app.route('/api/username', username)
     return app
   }
 
-  // Build a valid mock cashuA token for tests
-  function mockCashuToken(amount: number = 2000, mint: string = 'https://testmint.example.com'): string {
-    const payload = {
-      token: [{ mint, proofs: [{ amount, id: 'test-id', secret: `secret-${Date.now()}-${Math.random()}`, C: 'test-C-value' }] }],
-      unit: 'sat'
-    }
-    // base64url encode
-    const b64 = btoa(JSON.stringify(payload)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-    return `cashuA${b64}`
-  }
-
   const mockEnv = createExecutionContext()
 
-  describe('POST /reserve - Reserve username with email', () => {
-    it('should create a reservation for an available username', async () => {
-      const app = createTestApp()
-      const db = createMockDB()
+  it('returns 404 for retired POST /api/username/reserve', async () => {
+    const app = createTestApp()
+    const db = createMockDB()
 
-      const req = new Request('http://localhost/api/username/reserve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: 'alice', email: 'alice@example.com', cashu_token: mockCashuToken() })
-      })
-
-      const res = await app.fetch(req, { DB: db, ALLOWED_MINTS: 'https://testmint.example.com' }, mockEnv)
-      expect(res.status).toBe(200)
-      const json = await res.json() as any
-      expect(json.ok).toBe(true)
-      expect(json.name).toBe('alice')
-      expect(json.canonical).toBe('alice')
-      expect(json.message).toContain('email')
-      expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*')
+    const req = new Request('http://localhost/api/username/reserve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'alice', email: 'alice@example.com', invite_code: 'LEGACY-CODE' })
     })
 
-    it('should preserve display case in reservation', async () => {
-      const app = createTestApp()
-      const db = createMockDB()
-
-      const req = new Request('http://localhost/api/username/reserve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: 'AliceInWonderland', email: 'alice@example.com', cashu_token: mockCashuToken() })
-      })
-
-      const res = await app.fetch(req, { DB: db, ALLOWED_MINTS: 'https://testmint.example.com' }, mockEnv)
-      expect(res.status).toBe(200)
-      const json = await res.json() as any
-      expect(json.name).toBe('AliceInWonderland')
-      expect(json.canonical).toBe('aliceinwonderland')
-    })
-
-    it('should reject missing name', async () => {
-      const app = createTestApp()
-      const db = createMockDB()
-
-      const req = new Request('http://localhost/api/username/reserve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: 'alice@example.com' })
-      })
-
-      const res = await app.fetch(req, { DB: db }, mockEnv)
-      expect(res.status).toBe(400)
-      const json = await res.json() as any
-      expect(json.ok).toBe(false)
-      expect(json.error).toContain('name')
-    })
-
-    it('should reject missing email', async () => {
-      const app = createTestApp()
-      const db = createMockDB()
-
-      const req = new Request('http://localhost/api/username/reserve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: 'alice' })
-      })
-
-      const res = await app.fetch(req, { DB: db }, mockEnv)
-      expect(res.status).toBe(400)
-      const json = await res.json() as any
-      expect(json.ok).toBe(false)
-      expect(json.error).toContain('email')
-    })
-
-    it('should reject invalid email format', async () => {
-      const app = createTestApp()
-      const db = createMockDB()
-
-      const req = new Request('http://localhost/api/username/reserve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: 'alice', email: 'not-an-email' })
-      })
-
-      const res = await app.fetch(req, { DB: db }, mockEnv)
-      expect(res.status).toBe(400)
-      const json = await res.json() as any
-      expect(json.ok).toBe(false)
-      expect(json.error).toContain('email')
-    })
-
-    it('should reject invalid username format', async () => {
-      const app = createTestApp()
-      const db = createMockDB()
-
-      const req = new Request('http://localhost/api/username/reserve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: 'alice_bad', email: 'alice@example.com' })
-      })
-
-      const res = await app.fetch(req, { DB: db }, mockEnv)
-      expect(res.status).toBe(400)
-      const json = await res.json() as any
-      expect(json.ok).toBe(false)
-    })
-
-    it('should reject reservation of an active username', async () => {
-      const app = createTestApp()
-      const db = createMockDB([{
-        id: 1, name: 'alice', username_display: 'alice', username_canonical: 'alice',
-        pubkey: 'a'.repeat(64), status: 'active', reservation_expires_at: null
-      }])
-
-      const req = new Request('http://localhost/api/username/reserve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: 'alice', email: 'alice@example.com' })
-      })
-
-      const res = await app.fetch(req, { DB: db }, mockEnv)
-      expect(res.status).toBe(409)
-      const json = await res.json() as any
-      expect(json.ok).toBe(false)
-      expect(json.error).toContain('already taken')
-    })
-
-    it('fails closed when reserving a pending-release username', async () => {
-      const app = createTestApp()
-      const db = createMockDB([{
-        id: 1, name: 'alice', username_display: 'alice', username_canonical: 'alice',
-        pubkey: 'a'.repeat(64), status: 'pending-release', reservation_expires_at: null
-      }])
-      const req = new Request('http://localhost/api/username/reserve', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: 'alice', email: 'alice@example.com' })
-      })
-      const res = await app.fetch(req, { DB: db }, mockEnv)
-      expect(res.status).toBe(409)
-    })
-
-    it('should reject reservation of a confirmed-reserved username', async () => {
-      const app = createTestApp()
-      const db = createMockDB([{
-        id: 1, name: 'alice', username_display: 'alice', username_canonical: 'alice',
-        pubkey: null, status: 'reserved', reservation_expires_at: null
-      }])
-
-      const req = new Request('http://localhost/api/username/reserve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: 'alice', email: 'alice@example.com' })
-      })
-
-      const res = await app.fetch(req, { DB: db }, mockEnv)
-      expect(res.status).toBe(409)
-      const json = await res.json() as any
-      expect(json.ok).toBe(false)
-    })
-
-    it('should reject reservation of a pending-confirmation username', async () => {
-      const futureExpiry = Math.floor(Date.now() / 1000) + 86400
-      const app = createTestApp()
-      const db = createMockDB([{
-        id: 1, name: 'alice', username_display: 'alice', username_canonical: 'alice',
-        pubkey: null, status: 'pending-confirmation', reservation_expires_at: futureExpiry
-      }])
-
-      const req = new Request('http://localhost/api/username/reserve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: 'alice', email: 'alice@example.com' })
-      })
-
-      const res = await app.fetch(req, { DB: db }, mockEnv)
-      expect(res.status).toBe(409)
-      const json = await res.json() as any
-      expect(json.ok).toBe(false)
-      expect(json.error).toContain('pending email confirmation')
-    })
-
-    it('should allow reservation when pending-confirmation has expired', async () => {
-      const pastExpiry = Math.floor(Date.now() / 1000) - 86400
-      const app = createTestApp()
-      const db = createMockDB([{
-        id: 1, name: 'alice', username_display: 'alice', username_canonical: 'alice',
-        pubkey: null, status: 'pending-confirmation', reservation_expires_at: pastExpiry
-      }])
-
-      const req = new Request('http://localhost/api/username/reserve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: 'alice', email: 'newalice@example.com', cashu_token: mockCashuToken() })
-      })
-
-      const res = await app.fetch(req, { DB: db, ALLOWED_MINTS: 'https://testmint.example.com' }, mockEnv)
-      expect(res.status).toBe(200)
-      const json = await res.json() as any
-      expect(json.ok).toBe(true)
-    })
-
-    it('should rate-limit to 5 reservations per email per hour', async () => {
-      const app = createTestApp()
-      // Pre-populate 5 reservation tokens for the same email
-      const db = createMockDB()
-      const now = Math.floor(Date.now() / 1000)
-      const internalDB = db as any
-      for (let i = 0; i < 5; i++) {
-        internalDB._mockReservationTokens.push({
-          id: i + 1,
-          token: `token-${i}`,
-          username_canonical: `user${i}`,
-          email: 'spammer@example.com',
-          created_at: now - 100,
-          confirmed_at: null,
-          expires_at: now + 86400
-        })
-      }
-
-      const req = new Request('http://localhost/api/username/reserve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: 'newname', email: 'spammer@example.com' })
-      })
-
-      const res = await app.fetch(req, { DB: db }, mockEnv)
-      expect(res.status).toBe(429)
-      const json = await res.json() as any
-      expect(json.ok).toBe(false)
-      expect(json.error).toContain('Too many')
-    })
+    const res = await app.fetch(req, { DB: db }, mockEnv)
+    expect(res.status).toBe(404)
   })
 
-  describe('GET /confirm - Confirm reservation via token', () => {
-    it('should confirm a valid pending reservation', async () => {
-      const app = createTestApp()
-      const futureExpiry = Math.floor(Date.now() / 1000) + 86400
-      const db = createMockDB([{
-        id: 1, name: 'alice', username_display: 'alice', username_canonical: 'alice',
-        pubkey: null, status: 'pending-confirmation', reservation_expires_at: futureExpiry,
-        confirmation_token: 'valid-token-123'
-      }])
-      const internalDB = db as any
-      internalDB._mockReservationTokens.push({
-        id: 1, token: 'valid-token-123', username_canonical: 'alice',
-        email: 'alice@example.com', created_at: Math.floor(Date.now() / 1000) - 60,
-        confirmed_at: null, expires_at: futureExpiry
-      })
+  it('returns 404 for retired GET /api/username/confirm', async () => {
+    const app = createTestApp()
+    const db = createMockDB()
 
-      const req = new Request('http://localhost/api/username/confirm?token=valid-token-123', {
-        method: 'GET'
-      })
-
-      const res = await app.fetch(req, { DB: db }, mockEnv)
-      expect(res.status).toBe(200)
-      const json = await res.json() as any
-      expect(json.ok).toBe(true)
-      expect(json.canonical).toBe('alice')
-      expect(json.subscription_expires_at).toBeGreaterThan(Math.floor(Date.now() / 1000))
-      expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*')
+    const req = new Request('http://localhost/api/username/confirm?token=valid-token-123', {
+      method: 'GET'
     })
 
-    it('should reject missing token', async () => {
-      const app = createTestApp()
-      const db = createMockDB()
-
-      const req = new Request('http://localhost/api/username/confirm', {
-        method: 'GET'
-      })
-
-      const res = await app.fetch(req, { DB: db }, mockEnv)
-      expect(res.status).toBe(400)
-      const json = await res.json() as any
-      expect(json.ok).toBe(false)
-      expect(json.error).toContain('token')
-    })
-
-    it('should reject unknown token', async () => {
-      const app = createTestApp()
-      const db = createMockDB()
-
-      const req = new Request('http://localhost/api/username/confirm?token=nonexistent', {
-        method: 'GET'
-      })
-
-      const res = await app.fetch(req, { DB: db }, mockEnv)
-      expect(res.status).toBe(404)
-      const json = await res.json() as any
-      expect(json.ok).toBe(false)
-    })
-
-    it('should reject an already-confirmed token', async () => {
-      const app = createTestApp()
-      const db = createMockDB()
-      const internalDB = db as any
-      internalDB._mockReservationTokens.push({
-        id: 1, token: 'already-used', username_canonical: 'alice',
-        email: 'alice@example.com', created_at: Math.floor(Date.now() / 1000) - 3600,
-        confirmed_at: Math.floor(Date.now() / 1000) - 1800,
-        expires_at: Math.floor(Date.now() / 1000) + 86400
-      })
-
-      const req = new Request('http://localhost/api/username/confirm?token=already-used', {
-        method: 'GET'
-      })
-
-      const res = await app.fetch(req, { DB: db }, mockEnv)
-      expect(res.status).toBe(409)
-      const json = await res.json() as any
-      expect(json.ok).toBe(false)
-      expect(json.error).toContain('already been used')
-    })
-
-    it('should reject an expired token', async () => {
-      const app = createTestApp()
-      const db = createMockDB()
-      const internalDB = db as any
-      const pastExpiry = Math.floor(Date.now() / 1000) - 3600
-      internalDB._mockReservationTokens.push({
-        id: 1, token: 'expired-token', username_canonical: 'alice',
-        email: 'alice@example.com', created_at: Math.floor(Date.now() / 1000) - 90000,
-        confirmed_at: null, expires_at: pastExpiry
-      })
-
-      const req = new Request('http://localhost/api/username/confirm?token=expired-token', {
-        method: 'GET'
-      })
-
-      const res = await app.fetch(req, { DB: db }, mockEnv)
-      expect(res.status).toBe(410)
-      const json = await res.json() as any
-      expect(json.ok).toBe(false)
-      expect(json.error).toContain('expired')
-    })
+    const res = await app.fetch(req, { DB: db }, mockEnv)
+    expect(res.status).toBe(404)
   })
 
   describe('POST /claim - pending-confirmation blocks claiming', () => {

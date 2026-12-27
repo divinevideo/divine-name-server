@@ -27,7 +27,6 @@ vi.mock('../utils/fastly-sync', async () => {
 
 vi.mock('../utils/email', () => ({
   sendAssignmentNotificationEmail: vi.fn().mockResolvedValue(undefined),
-  sendReservationConfirmationEmail: vi.fn().mockResolvedValue(undefined),
 }))
 
 import admin from './admin'

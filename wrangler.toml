@@ -16,10 +16,7 @@ routes = [
 # A secret cannot share this var's name: deploying the var replaces and deletes
 # a secret of the same name, and `wrangler secret put` fails while the var exists.
 
-# Payment/invite gate for public name reservations
-# ALLOWED_MINTS: comma-separated list of trusted Cashu mint URLs (e.g. "https://mint.example.com")
-# NAME_PRICE_SATS: minimum sat amount required to reserve a name (default: 1000)
-# INVITE_FAUCET_URL: base URL of the invite code faucet service (e.g. "https://faucet.example.com")
+# Admin assignment notification email
 # Set via wrangler secret put SENDGRID_API_KEY
 # Judgment enforcement: see docs/username-judgment.md. The prepared binding and
 # starting threshold below enforce immediately when this configuration is deployed.
@@ -57,9 +54,6 @@ ACCOUNT_STATUS_BATCH_URL = "https://relay.divine.video/api/admin/users/status"
 # Set empty ("") to disable; the config test in src/utils/lightning.test.ts
 # checks this value, so change it in the same commit.
 LIGHTNING_ALLOWED_MINTS = "https://mint.minibits.cash/Bitcoin"
-# ALLOWED_MINTS = "https://8333.space:3338,https://mint.minibits.cash/Bitcoin"
-# NAME_PRICE_SATS = "1000"
-# INVITE_FAUCET_URL = "https://faucet.divine.video"
 
 [ai]
 binding = "AI"

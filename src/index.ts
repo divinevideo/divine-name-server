@@ -16,7 +16,7 @@ import internalImport from './routes/internal-import'
 import internalVerifiedMinor from './routes/internal-verified-minor'
 import { sweepFastlyNames } from './utils/fastly-sweep'
 import { desiredUsernameSyncItem } from './utils/username-fastly-reconcile'
-import { getUsernameSyncStates, getUsernamesUpdatedSince, expireStaleReservations, expireHolds, getQueuedFastlySyncTasks, enqueueFastlySyncTask, clearFastlySyncTasks, markFastlySyncTaskFailures, getStaleReleaseAttempts, rollbackReleaseAttempt } from './db/queries'
+import { getUsernameSyncStates, getUsernamesUpdatedSince, expireHolds, getQueuedFastlySyncTasks, enqueueFastlySyncTask, clearFastlySyncTasks, markFastlySyncTaskFailures, getStaleReleaseAttempts, rollbackReleaseAttempt } from './db/queries'
 import { syncBatch, parseRelayHints, type UsernameKVData } from './utils/fastly-sync'
 import { pruneBlocklistData } from './db/block-verdicts'
 import { pruneLightningQuotes } from './utils/lightning-prune'
@@ -129,12 +129,6 @@ export default {
   fetch: app.fetch,
   async scheduled(event: ScheduledEvent, env: Bindings, ctx: ExecutionContext) {
     await pruneBlocklistData(env.DB, Math.floor(Date.now() / 1000))
-
-    // Expire unconfirmed reservations older than 48 hours
-    const expired = await expireStaleReservations(env.DB)
-    if (expired > 0) {
-      console.log(`Cron: expired ${expired} stale pending-confirmation reservations`)
-    }
 
     const clearedHolds = await expireHolds(env.DB)
     if (clearedHolds > 0) {

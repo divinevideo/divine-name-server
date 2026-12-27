@@ -2,7 +2,7 @@
 // ABOUTME: Validates search functionality with fake D1 database
 
 import { describe, it, expect, vi } from 'vitest'
-import { searchUsernames, claimUsername, assignUsername, createReservation, reserveUsername, revokeUsername, restoreUsername, addTag, removeTag, getTagsForUsername, getTagDetailsForUsername, getTagsForUsernames, getAllTags, getUsernameByName, getUsernameStats, updateAdminNotes, getActiveUsernamesPaginated, countActiveUsernames, enqueueFastlySyncTask, getQueuedFastlySyncTasks, clearFastlySyncTasks, markFastlySyncTaskFailures, type SearchParams, type Username } from './queries'
+import { searchUsernames, claimUsername, assignUsername, reserveUsername, revokeUsername, restoreUsername, addTag, removeTag, getTagsForUsername, getTagDetailsForUsername, getTagsForUsernames, getAllTags, getUsernameByName, getUsernameStats, updateAdminNotes, getActiveUsernamesPaginated, countActiveUsernames, enqueueFastlySyncTask, getQueuedFastlySyncTasks, clearFastlySyncTasks, markFastlySyncTaskFailures, type SearchParams, type Username } from './queries'
 import { createFakeD1, type MockRecord } from './test-helpers'
 
 const mockRecords: MockRecord[] = [
@@ -602,48 +602,6 @@ describe('reserveUsername', () => {
   })
 })
 
-describe('createReservation', () => {
-  it('should set claim_source to public-reservation', async () => {
-    const sqlStatements: string[] = []
-    const mockDB = {
-      prepare: (sql: string) => {
-        sqlStatements.push(sql)
-        return {
-          bind: (..._params: any[]) => ({
-            run: async () => ({ success: true }),
-          }),
-        }
-      },
-    } as unknown as D1Database
-
-    await createReservation(mockDB, 'TestUser', 'testuser', 'test@example.com', 'token123', 9999999999)
-
-    const insertSql = sqlStatements[0]
-    expect(insertSql).toContain("'public-reservation'")
-    expect(insertSql).toContain('claim_source')
-  })
-
-  it('should clear revoked_at in ON CONFLICT clause', async () => {
-    const sqlStatements: string[] = []
-    const mockDB = {
-      prepare: (sql: string) => {
-        sqlStatements.push(sql)
-        return {
-          bind: (..._params: any[]) => ({
-            run: async () => ({ success: true }),
-          }),
-        }
-      },
-    } as unknown as D1Database
-
-    await createReservation(mockDB, 'TestUser', 'testuser', 'test@example.com', 'token123', 9999999999)
-
-    const insertSql = sqlStatements[0]
-    expect(insertSql).toContain('ON CONFLICT')
-    expect(insertSql).toContain('revoked_at = NULL')
-  })
-})
-
 // Stateful mock that faithfully tracks revoked_at through the revoke-then-upsert flow.
 // Reproduces the reclaimed-name regression: claimUsername on a name the same pubkey already owns
 // should NOT leave revoked_at set.
@@ -852,20 +810,6 @@ describe('revoked_at clearing (reclaimed-name regression)', () => {
 
     const record = db._records.find(r => r.username_canonical === 'brandname')!
     expect(record.status).toBe('reserved')
-    expect(record.revoked_at).toBeNull()
-  })
-
-  it('createReservation: reserving over a revoked name should clear revoked_at', async () => {
-    const db = createStatefulMockDB([{
-      id: 1, name: 'expiredres', username_display: 'ExpiredRes', username_canonical: 'expiredres',
-      pubkey: null, status: 'revoked', revoked_at: 1700000000,
-      created_at: 1699000000, updated_at: 1700000000,
-    }])
-
-    await createReservation(db, 'ExpiredRes', 'expiredres', 'user@example.com', 'token123', 9999999999)
-
-    const record = db._records.find(r => r.username_canonical === 'expiredres')!
-    expect(record.status).toBe('pending-confirmation')
     expect(record.revoked_at).toBeNull()
   })
 
