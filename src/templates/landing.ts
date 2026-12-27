@@ -1,5 +1,5 @@
 // ABOUTME: Landing page template for names.divine.video
-// ABOUTME: Hero section + real-time name search + reservation form with Cashu/invite payment
+// ABOUTME: Hero section + real-time username availability search
 
 import { layout } from './layout'
 
@@ -10,7 +10,7 @@ export function landingPage(): string {
         Claim your <span class="text-divine">@name</span>.divine.video
       </h1>
       <p class="text-lg text-gray-400 max-w-xl mx-auto">
-        Get your unique Nostr identity on diVine. Use it as your NIP-05 address, profile URL, and more.
+        Get your unique Nostr identity on Divine. Use it as your NIP-05 address, profile URL, and more.
       </p>
     </div>
 
@@ -39,48 +39,18 @@ export function landingPage(): string {
       <!-- Result -->
       <div id="check-result" class="mb-6"></div>
 
-      <!-- Reserve form (hidden initially) -->
-      <div id="reserve-form" class="hidden fade-in">
-        <div class="bg-gray-900 border border-gray-700 rounded-lg p-6">
-          <h2 id="reserve-heading" class="text-lg font-semibold mb-4"></h2>
-
-          <div class="mb-4">
-            <label for="email-input" class="block text-sm text-gray-400 mb-1">Email address</label>
-            <input
-              id="email-input"
-              type="email"
-              placeholder="you@example.com"
-              class="w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-lg text-white
-                     placeholder-gray-500 focus:outline-none focus:border-divine focus:ring-1 focus:ring-divine
-                     transition-colors"
-            >
-            <p class="text-xs text-gray-500 mt-1">We'll send a confirmation link. Your email is never shared.</p>
-          </div>
-
-          <!-- Invite code input -->
-          <div id="invite-field" class="mb-4">
-            <label for="invite-input" class="block text-sm text-gray-400 mb-1">Invite code</label>
-            <input
-              id="invite-input"
-              type="text"
-              placeholder="Enter your invite code"
-              class="w-full px-3 py-2 bg-gray-800 border border-gray-600 rounded-lg text-white
-                     placeholder-gray-500 focus:outline-none focus:border-divine focus:ring-1 focus:ring-divine
-                     transition-colors"
-            >
-          </div>
-
-          <button id="submit-btn" type="button"
-            class="w-full py-3 bg-divine hover:bg-divine-600 text-white font-semibold rounded-lg
-                   transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
-            Reserve Name
-          </button>
-
-          <div id="submit-result" class="mt-4"></div>
-        </div>
+      <!-- Claim guidance -->
+      <div class="bg-gray-900 border border-gray-800 rounded-lg p-6 text-sm text-gray-400">
+        <p class="text-gray-200 font-medium mb-2">How to claim your name</p>
+        <p class="mb-4">
+          Names are claimed directly with your Divine account &mdash; no separate signup form or payment step needed.
+        </p>
+        <a href="https://divine.video"
+           class="inline-block px-4 py-2 bg-divine hover:bg-divine-600 text-white font-semibold rounded-lg transition-colors">
+          Open Divine
+        </a>
       </div>
     </div>
-
   `
 
   const scripts = `<script>
@@ -88,26 +58,16 @@ export function landingPage(): string {
   const nameInput = document.getElementById('name-input');
   const spinner = document.getElementById('search-spinner');
   const checkResult = document.getElementById('check-result');
-  const reserveForm = document.getElementById('reserve-form');
-  const reserveHeading = document.getElementById('reserve-heading');
-  const emailInput = document.getElementById('email-input');
-  const inviteInput = document.getElementById('invite-input');
-  const submitBtn = document.getElementById('submit-btn');
-  const submitResult = document.getElementById('submit-result');
 
   let debounceTimer = null;
-  let currentName = '';
 
   nameInput.addEventListener('input', function() {
     const val = nameInput.value.trim();
     clearTimeout(debounceTimer);
-    submitResult.innerHTML = '';
 
     if (!val) {
       spinner.classList.add('hidden');
       checkResult.innerHTML = '';
-      reserveForm.classList.add('hidden');
-      currentName = '';
       return;
     }
 
@@ -116,14 +76,29 @@ export function landingPage(): string {
   });
 
   async function checkName(name) {
-    currentName = name;
+    if (name === '.' || name === '..') {
+      spinner.classList.add('hidden');
+      checkResult.innerHTML =
+        '<div class="flex items-center gap-2 text-red-400 fade-in py-2">' +
+          '<svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">' +
+            '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>' +
+          '</svg>' +
+          '<span><strong>' + escapeHtml(name) + '</strong> &mdash; is unavailable</span>' +
+        '</div>';
+      return;
+    }
+
     try {
       const res = await fetch('/api/username/check/' + encodeURIComponent(name));
-      const data = await res.json();
+      const data = res.ok ? await res.json() : null;
+
+      // If user typed something else while we were fetching, ignore stale response
+      if (nameInput.value.trim() !== name) return;
       spinner.classList.add('hidden');
 
-      // If user typed something else while we were fetching, ignore
-      if (nameInput.value.trim() !== name) return;
+      if (!res.ok || !data || data.ok !== true) {
+        throw new Error('Check failed');
+      }
 
       if (data.available) {
         checkResult.innerHTML =
@@ -131,11 +106,8 @@ export function landingPage(): string {
             '<svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">' +
               '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/>' +
             '</svg>' +
-            '<span><strong>' + escapeHtml(data.canonical || name) + '</strong> is available!</span>' +
+            '<span><strong>@' + escapeHtml(data.canonical || name) + '.divine.video</strong> is available! Claim it in the Divine app.</span>' +
           '</div>';
-
-        reserveHeading.textContent = 'Reserve @' + (data.canonical || name) + '.divine.video';
-        reserveForm.classList.remove('hidden');
       } else {
         checkResult.innerHTML =
           '<div class="flex items-center gap-2 text-red-400 fade-in py-2">' +
@@ -145,78 +117,25 @@ export function landingPage(): string {
             '<span><strong>' + escapeHtml(data.canonical || name) + '</strong> ' +
             (data.reason ? '&mdash; ' + escapeHtml(data.reason) : 'is unavailable') + '</span>' +
           '</div>';
-        reserveForm.classList.add('hidden');
       }
     } catch (err) {
+      if (nameInput.value.trim() !== name) return;
       spinner.classList.add('hidden');
       checkResult.innerHTML =
         '<div class="text-red-400 py-2 fade-in">Error checking name. Please try again.</div>';
-      reserveForm.classList.add('hidden');
     }
   }
 
-  submitBtn.addEventListener('click', async function() {
-    const name = currentName;
-    const email = emailInput.value.trim();
-
-    if (!name) return;
-    if (!email || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email)) {
-      submitResult.innerHTML = '<div class="text-red-400 text-sm">Please enter a valid email address.</div>';
-      return;
-    }
-
-    const code = inviteInput.value.trim();
-    if (!code) {
-      submitResult.innerHTML = '<div class="text-red-400 text-sm">Please enter an invite code.</div>';
-      return;
-    }
-
-    const payload = { name: name, email: email, invite_code: code };
-
-    submitBtn.disabled = true;
-    submitBtn.textContent = 'Reserving...';
-    submitResult.innerHTML = '';
-
-    try {
-      const res = await fetch('/api/username/reserve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      const data = await res.json();
-
-      if (data.ok) {
-        submitResult.innerHTML =
-          '<div class="bg-divine/10 border border-divine/30 rounded-lg p-4 fade-in">' +
-            '<div class="flex items-center gap-2 text-divine font-semibold mb-1">' +
-              '<svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">' +
-                '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"/>' +
-              '</svg>' +
-              'Check your email!' +
-            '</div>' +
-            '<p class="text-sm text-gray-300">We sent a confirmation link to <strong>' + escapeHtml(email) + '</strong>. ' +
-            'Click it within 48 hours to complete your reservation.</p>' +
-          '</div>';
-        submitBtn.classList.add('hidden');
-      } else {
-        submitResult.innerHTML = '<div class="text-red-400 text-sm fade-in">' + escapeHtml(data.error || 'Something went wrong.') + '</div>';
-        submitBtn.disabled = false;
-        submitBtn.textContent = 'Reserve Name';
-      }
-    } catch (err) {
-      submitResult.innerHTML = '<div class="text-red-400 text-sm fade-in">Network error. Please try again.</div>';
-      submitBtn.disabled = false;
-      submitBtn.textContent = 'Reserve Name';
-    }
-  });
-
   function escapeHtml(s) {
-    var d = document.createElement('div');
-    d.textContent = s;
-    return d.innerHTML;
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#039;');
   }
 })();
 </script>`
 
-  return layout({ title: 'diVine Names — Claim your @name.divine.video', body, scripts })
+  return layout({ title: 'Divine Names — Claim your @name.divine.video', body, scripts })
 }

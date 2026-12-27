@@ -10,7 +10,6 @@ import { createSqliteD1, seedUsername, sqliteAvailable } from '../db/sqlite-test
 
 vi.mock('../utils/email', () => ({
   sendAssignmentNotificationEmail: vi.fn().mockResolvedValue(undefined),
-  sendReservationConfirmationEmail: vi.fn().mockResolvedValue(undefined),
 }))
 
 const OWNER = 'a'.repeat(64)

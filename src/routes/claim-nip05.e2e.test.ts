@@ -14,11 +14,6 @@ vi.mock('../middleware/nip98', () => ({
   verifyNip98Event: vi.fn()
 }))
 
-// Mock email utility to avoid real SendGrid calls in tests
-vi.mock('../utils/email', () => ({
-  sendReservationConfirmationEmail: vi.fn().mockResolvedValue(undefined)
-}))
-
 // Mock Fastly sync utilities
 vi.mock('../utils/fastly-sync', () => ({
   syncUsernameToFastly: vi.fn().mockResolvedValue({ success: true }),

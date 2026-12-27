@@ -8,8 +8,7 @@ import { getUsernameByName } from '../db/queries'
 
 // Mock the email utility so tests don't hit SendGrid
 vi.mock('../utils/email', () => ({
-  sendAssignmentNotificationEmail: vi.fn().mockResolvedValue(undefined),
-  sendReservationConfirmationEmail: vi.fn().mockResolvedValue(undefined)
+  sendAssignmentNotificationEmail: vi.fn().mockResolvedValue(undefined)
 }))
 
 const mockFetch = vi.fn()

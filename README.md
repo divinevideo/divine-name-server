@@ -2,12 +2,11 @@
 
 A Cloudflare Worker that gives Divine members a human-readable identity: a `username` that works as a NIP-05 Nostr address, an ActivityPub/WebFinger handle, an ATProto handle, and a profile page at `username.divine.video`. One name, resolvable across the open social protocols.
 
-The Worker owns the username registry, a public reservation and claiming flow, and an admin console. It runs on the public edge (not the ArgoCD-managed GKE stack) and mirrors its read model to Fastly KV so `divine-router` can answer identity lookups at the edge. Because it publishes the public identity model that other services consume, deploy it alongside `divine-router`, `pds.divine.video`, and `entryway.divine.video`.
+The Worker owns the username registry, NIP-98 claiming flow, and an admin console. It runs on the public edge (not the ArgoCD-managed GKE stack) and mirrors its read model to Fastly KV so `divine-router` can answer identity lookups at the edge. Because it publishes the public identity model that other services consume, deploy it alongside `divine-router`, `pds.divine.video`, and `entryway.divine.video`.
 
 ## Features
 
-- **Username claiming** — Members claim a username with a NIP-98 signed HTTP request that proves ownership of their Nostr key. No sessions, no passwords.
-- **Public reservation flow** — A pre-claim reservation path (`names.divine.video`) that gates names behind a Cashu payment or an invite code, confirms ownership by email, and expires unconfirmed holds after 48 hours.
+- **Username claiming** — Members claim a username with a NIP-98 signed HTTP request (`POST /api/username/claim`) that proves ownership of their Nostr key. There is no payment, invite-code, or separate public reservation step.
 - **NIP-05 verification** — Serves `/.well-known/nostr.json` at both the root domain (`alice@divine.video`) and the per-user subdomain (`_@alice.divine.video`).
 - **Subdomain profiles** — `https://alice.divine.video/` renders the Divine web app shell with the user's profile pre-injected, plus Open Graph and Twitter card tags for rich sharing.
 - **Lightning addresses (off by default)** — `alice@divine.video` can be paid from any Lightning wallet, with the payment landing in the member's own Cashu wallet. The Worker hands out invoices but cannot redeem them. See [Lightning addresses](#lightning-addresses).
@@ -26,12 +25,12 @@ The Divine Name Server is a **single Cloudflare Worker** (`src/index.ts`, built 
 |----------|---------|
 | `divine.video` | Root NIP-05 (`/.well-known/nostr.json`), WebFinger, NodeInfo |
 | `alice.divine.video` | Per-user subdomain: profile page + subdomain NIP-05 |
-| `names.divine.video` | Public landing page, reservation flow, email confirmation |
+| `names.divine.video` | Public landing page and real-time username availability search |
 | `names.admin.divine.video` | Admin UI (React SPA) and admin API |
 
 ### Storage
 
-- **Cloudflare D1** (`DB`) — The source of truth: the `usernames` registry, `reserved_words`, reservations, tags, and the Fastly sync queue.
+- **Cloudflare D1** (`DB`) — The source of truth: the `usernames` registry, `reserved_words`, tags, and the Fastly sync queue.
 - **Cloudflare KV** (`SESSION_KV`) — Keycast OAuth admin sessions.
 - **Fastly KV** — An edge mirror of the active username read model, consumed by `divine-router` to answer NIP-05 and ATProto handle lookups close to the user. D1 writes are pushed to Fastly on the request path and reconciled hourly by cron.
 
@@ -55,12 +54,11 @@ Admin API routes are guarded on two axes:
 
 A scheduled handler runs hourly (`0 * * * *`):
 
-1. Expires unconfirmed reservations older than 48 hours.
-2. Returns deletion-held names to circulation after one year.
-3. Restores abandoned pending username releases after their recorded 72-hour recovery deadline; expiry never burns a name.
-4. Reconciles usernames changed in the last six hours, plus anything left in the durable Fastly sync queue, into Fastly KV — syncing active names and deleting revoked, burned, pending-release, or held names. Versioned queue entries prevent an older edge operation from clearing newer desired state.
-5. Compares 100 more names per run from a durable cursor over the whole `usernames` table (migration `0015`), re-reading each name's current D1 state and reconciling only differences or failed reads, so drift older than the six-hour window heals eventually. Retry-queue payloads are also re-derived from current D1 state. See [Ownership-checked imports and name reconciliation](docs/name-import-reconciliation.md) for the rollout order.
-6. Cleans up Lightning address quotes: asks the mint about up to 50 unclaimed quotes whose invoice expired more than a day ago, and deletes only those the mint reports unpaid. Claimed quotes are dropped after 30 days. This step runs last and its failure does not affect the others.
+1. Returns deletion-held names to circulation after one year.
+2. Restores abandoned pending username releases after their recorded 72-hour recovery deadline; expiry never burns a name.
+3. Reconciles usernames changed in the last six hours, plus anything left in the durable Fastly sync queue, into Fastly KV — syncing active names and deleting revoked, burned, pending-release, or held names. Versioned queue entries prevent an older edge operation from clearing newer desired state.
+4. Compares 100 more names per run from a durable cursor over the whole `usernames` table (migration `0015`), re-reading each name's current D1 state and reconciling only differences or failed reads, so drift older than the six-hour window heals eventually. Retry-queue payloads are also re-derived from current D1 state. See [Ownership-checked imports and name reconciliation](docs/name-import-reconciliation.md) for the rollout order.
+5. Cleans up Lightning address quotes: asks the mint about up to 50 unclaimed quotes whose invoice expired more than a day ago, and deletes only those the mint reports unpaid. Claimed quotes are dropped after 30 days. This step runs last and its failure does not affect the others.
 
 ## Getting started
 
@@ -129,10 +127,7 @@ Bindings and variables live in `wrangler.toml`.
 | `FASTLY_API_TOKEN` | secret | Auth for Fastly KV sync (`wrangler secret put`) |
 | `ATPROTO_SYNC_TOKEN` | secret | Bearer token for the internal ATProto sync endpoint |
 | `USERNAME_IMPORT_TOKEN` | secret | Bearer token for the internal Vine import endpoint. It can create active names, so keep it separate from the other service tokens; the endpoint answers 503 until it is set |
-| `SENDGRID_API_KEY` | secret | Sends reservation-confirmation and assignment emails |
-| `ALLOWED_MINTS` | var | Comma-separated Cashu mint allowlist for paid reservations |
-| `NAME_PRICE_JSON` | var | Overrides the tiered reservation pricing (JSON of length tier → sats) |
-| `INVITE_FAUCET_URL` | var | Base URL of the invite-code faucet |
+| `SENDGRID_API_KEY` | secret | Sends admin username-assignment notification emails |
 | `AP_ACTOR_BASE_URL` | var | Base URL for ActivityPub actor links in WebFinger responses |
 | `LIGHTNING_ALLOWED_MINTS` | var | Comma-separated Cashu mints that Lightning addresses may use. Checked in under `[vars]` in `wrangler.toml` with default `https://mint.minibits.cash/Bitcoin`. Unset or empty turns Lightning addresses off; an entry that is not a plain `https://` mint URL also turns them off. A secret cannot override it: deploying the var replaces and deletes a secret of the same name, and `wrangler secret put` fails while the var exists |
 | `LIGHTNING_ADDRESS_DOMAIN` | var | Domain after the `@` in a Lightning address (default `divine.video`) |
@@ -168,9 +163,7 @@ All endpoints send permissive CORS headers so the Divine web and Flutter clients
 | `GET` | `/api/username/check/:name` | Check availability and validate format. No auth. |
 | `GET` | `/api/username/by-pubkey/:pubkey` | Look up the active username for a pubkey. No auth. |
 | `GET` | `/api/username/lookup/:name` | Look up public routing metadata for an active username. The `username_canonical` field contains the matched handle, falling back to the stored name for legacy records. Some imported handles, such as `first..last`, are not valid hostname labels, so check the value before building a URL from it. No auth. |
-| `POST` | `/api/username/reserve` | Reserve a name with email + Cashu payment or invite code. |
-| `GET` | `/api/username/confirm` | JSON email-confirmation callback for a reservation token. |
-| `POST` | `/api/username/claim` | Claim a name with NIP-98 auth. |
+| `POST` | `/api/username/claim` | Claim a name with NIP-98 auth. No payment or invite step. |
 | `POST` | `/api/username/release/prepare` | Hide and hold an owned name for an opaque deletion attempt. NIP-98 auth. |
 | `GET` | `/api/username/release/attempt` | Read the caller's latest durable release-attempt state. NIP-98 auth. |
 | `POST` | `/api/username/release/rollback` | Restore a recoverable release and return its stored terminal state. NIP-98 auth. |
@@ -233,21 +226,6 @@ The deletion coordinator uses `Authorization: Bearer <DELETION_COORDINATOR_TOKEN
 The legacy `POST /api/username/release` compatibility endpoint still performs an immediate permanent burn for clients that have not migrated to the recoverable lifecycle. Like finalize, it also removes the account's Lightning address registration and claimed quotes, and keeps unclaimed ones (see [Lightning addresses](#lightning-addresses)). Its removal is tracked by `TODO(#78)` in the route.
 
 Set the credential with `wrangler secret put DELETION_COORDINATOR_TOKEN`; it is intentionally separate from `ATPROTO_SYNC_TOKEN`.
-
-#### POST /api/username/reserve
-
-Hold a name before claiming it. Requires an `email` plus **either** a `cashu_token` (validated against `ALLOWED_MINTS` and the tiered price for the name length) **or** an `invite_code`. Rate-limited to 5 reservations per email per hour. On success the Worker emails a confirmation link; the hold expires in 48 hours if unconfirmed.
-
-```json
-{
-  "name": "alice",
-  "email": "alice@example.com",
-  "cashu_token": "cashuA...",
-  "invite_code": "optional-instead-of-payment"
-}
-```
-
-Reservation pricing is tiered by name length (shorter names cost more) with a curated premium-name list; defaults live in `src/utils/pricing.ts` and can be overridden with `NAME_PRICE_JSON`.
 
 ### NIP-05 and discovery
 
@@ -418,7 +396,7 @@ Admin sessions are established via the Keycast OAuth flow under `/api/admin/auth
 
 `POST /api/internal/username/set-atproto` — service-to-service variant of the ATProto linking endpoint, authenticated with the `ATPROTO_SYNC_TOKEN` bearer token.
 
-`POST /api/internal/username/import` — ownership-checked import of one archived Vine name, authenticated with the `USERNAME_IMPORT_TOKEN` bearer token. By default it inserts an active `vine-import` row and never updates an existing one. Callers that persist and use the returned name may send `allocate: true` to activate an unassigned reservation or receive a stable available alternative; policy-blocked names remain refused (see the allocation contract in the linked guide). It applies the same reserved-word rules as a self-service claim, without calling the judgment model. A refusal is a `409` with a `code`. `reserved` means the reserved-word list blocks the name, under the same term-scope and respelling rules a claim applies, or a cached judgment verdict blocked it. `unavailable` means the name contains an embedded word that needs judgment, and either no verdict is cached for the current blocklist and judgment settings or the judgment binding is present but `JUDGMENT_BLOCK_MIN` is malformed; with judgment not configured, such a name imports, as a claim of it would succeed. `taken` means the name already has a `usernames` row in any status (including a paid or admin reservation row, which a claim refuses as reserved), the pubkey already owns a name, or the pubkey's owner deleted their account. `reserved` and `unavailable` take precedence over `taken`, with one exception: the name's active owner replaying it gets `taken`, as a claim would let them keep it. See [Ownership-checked imports and name reconciliation](docs/name-import-reconciliation.md).
+`POST /api/internal/username/import` — ownership-checked import of one archived Vine name, authenticated with the `USERNAME_IMPORT_TOKEN` bearer token. By default it inserts an active `vine-import` row and never updates an existing one. Callers that persist and use the returned name may send `allocate: true` to activate an unassigned reservation or receive a stable available alternative; policy-blocked names remain refused (see the allocation contract in the linked guide). It applies the same reserved-word rules as a self-service claim, without calling the judgment model. A refusal is a `409` with a `code`. `reserved` means the reserved-word list blocks the name, under the same term-scope and respelling rules a claim applies, or a cached judgment verdict blocked it. `unavailable` means the name contains an embedded word that needs judgment, and either no verdict is cached for the current blocklist and judgment settings or the judgment binding is present but `JUDGMENT_BLOCK_MIN` is malformed; with judgment not configured, such a name imports, as a claim of it would succeed. `taken` means the name already has a `usernames` row in any status (including an admin reservation row, which a claim refuses as reserved), the pubkey already owns a name, or the pubkey's owner deleted their account. `reserved` and `unavailable` take precedence over `taken`, with one exception: the name's active owner replaying it gets `taken`, as a claim would let them keep it. See [Ownership-checked imports and name reconciliation](docs/name-import-reconciliation.md).
 
 The deletion coordinator endpoints under `/api/internal/username/release/` are authenticated with `DELETION_COORDINATOR_TOKEN`; their status, rollback, and finalize contracts are documented in [Recoverable release lifecycle](#recoverable-release-lifecycle).
 
@@ -467,7 +445,7 @@ Protected words (system routes, brand and protocol terms) that cannot be claimed
 
 One row per account key that relay-manager has marked as a minor: the lowercase key and when this Worker first heard of the mark (migration `0020`). It holds no username, case, reason or moderator. A row is removed when relay-manager lifts the mark; account deletion here does not remove it. Migration `0020` also guards wallet registration and new quote inserts against concurrent marking. Before the migration is applied the table is missing, which the Lightning routes read as no account being marked.
 
-Additional tables cover reservations, spent Cashu proofs, username tags, and the Fastly sync queue — see the corresponding migrations.
+Additional tables cover username tags and the Fastly sync queue — see the corresponding migrations. The retired `spent_cashu_proofs` and `reservation_tokens` tables are no longer read or written by this Worker and can be dropped in a follow-up migration after deployment and verifying both tables are empty.
 
 ## Username and relay rules
 
@@ -485,8 +463,7 @@ The service exposes the same pubkey in three forms:
 
 ## Security notes
 
-- **Cryptographic claims** — Every claim requires a valid, time-bound NIP-98 signature; there is no session state to hijack.
-- **Gated reservations** — Public reservations require payment or an invite code, are rate-limited per email, and are confirmed by email before activation.
+- **Cryptographic claims** — Every claim requires a valid, time-bound NIP-98 signature proving ownership of the Nostr pubkey; there is no session state to hijack and no payment or invite step.
 - **Admin defense in depth** — A hostname guard plus Cloudflare Access or an allowlisted Keycast session protect every admin route.
 - **Namespace protection** — Reserved words and service subdomains keep system routes and brand names unclaimable; burned names are permanently unavailable, while deletion-held names remain unavailable for one year.
 - **No hijacking** — A partial unique index prevents taking over a name owned by another pubkey.
