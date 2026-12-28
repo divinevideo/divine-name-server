@@ -90,7 +90,7 @@ describe.skipIf(!sqliteAvailable())('ownership-checked import', () => {
       for (const name of ['kkk', 'KKK', 'my-kkk']) {
         const response = await allocate(name, env)
         expect(response.status).toBe(409)
-        expect(await response.json()).toMatchObject({ code: 'reserved' })
+        expect(await response.json()).toMatchObject({ code: 'reserved', category: 'offensive' })
       }
       expect(sqlite.prepare('SELECT * FROM usernames').all()).toEqual(before)
       expect(run).not.toHaveBeenCalled()
@@ -124,7 +124,7 @@ describe.skipIf(!sqliteAvailable())('ownership-checked import', () => {
       reserve('already-owned', 'whole')
       const response = await allocate('alice')
       expect(response.status).toBe(409)
-      expect(await response.json()).toMatchObject({ code: 'reserved' })
+      expect(await response.json()).toMatchObject({ code: 'reserved', category: 'slur' })
       expect(rowCount()).toBe(1)
     })
 
@@ -201,7 +201,7 @@ describe.skipIf(!sqliteAvailable())('ownership-checked import', () => {
       }
       const response = await request({ name: 'zxqracer', pubkey, allocate: true }, 'import-test', true, {}, racing)
       expect(response.status).toBe(409)
-      expect(await response.json()).toMatchObject({ code: 'reserved' })
+      expect(await response.json()).toMatchObject({ code: 'reserved', category: 'slur' })
       expect(rowCount()).toBe(0)
     })
   })
@@ -213,9 +213,17 @@ describe.skipIf(!sqliteAvailable())('ownership-checked import', () => {
       reserve('zxqword', 'token')
       const res = await importAs('aa-zxqword')
       expect(res.status).toBe(409)
-      expect(await res.json()).toMatchObject({ ok: false, code: 'reserved' })
+      expect(await res.json()).toMatchObject({ ok: false, code: 'reserved', category: 'slur' })
       expect(rowCount()).toBe(0)
       expect(reconcileUsernameFastly).not.toHaveBeenCalled()
+    })
+    // The label is trimmed: production categories are free text and at least
+    // one stored row carries a trailing space.
+    it('reports the category of the refusing term with surrounding whitespace trimmed', async () => {
+      reserve('zxqword', 'token', 'Foul Language ')
+      const res = await importAs('aa-zxqword')
+      expect(res.status).toBe(409)
+      expect(await res.json()).toMatchObject({ ok: false, code: 'reserved', category: 'Foul Language' })
     })
     // Mixed case: classification has to read the canonical form, not the display.
     it('classifies the canonical form of a mixed-case name', async () => {
@@ -243,7 +251,7 @@ describe.skipIf(!sqliteAvailable())('ownership-checked import', () => {
     it('refuses an exact reserved match', async () => {
       const res = await importAs('admin')
       expect(res.status).toBe(409)
-      expect(await res.json()).toMatchObject({ ok: false, code: 'reserved' })
+      expect(await res.json()).toMatchObject({ ok: false, code: 'reserved', category: 'system' })
       expect(rowCount()).toBe(0)
     })
     it('refuses an ambiguous name it cannot confirm clear, without calling the judgment model', async () => {
@@ -278,7 +286,7 @@ describe.skipIf(!sqliteAvailable())('ownership-checked import', () => {
       await putBlockVerdict(db, 'zxqwordother', 1, `${JUDGMENT_POLICY}:0.5`, 'clear', 1, 0.1)
       const blocked = await importAs('zxqwordextra', env)
       expect(blocked.status).toBe(409)
-      expect(await blocked.json()).toMatchObject({ ok: false, code: 'reserved' })
+      expect(await blocked.json()).toMatchObject({ ok: false, code: 'reserved', category: 'slur' })
       expect((await importAs('zxqwordother', env)).status).toBe(201)
       expect(run).not.toHaveBeenCalled()
     })
@@ -317,7 +325,7 @@ describe.skipIf(!sqliteAvailable())('ownership-checked import', () => {
       // Mixed case: the lookup has to use the canonical form, not the display.
       const res = await request({ name: 'ZxqRacer', pubkey }, 'import-test', true, {}, racing)
       expect(res.status).toBe(409)
-      expect(await res.json()).toMatchObject({ ok: false, code: 'reserved' })
+      expect(await res.json()).toMatchObject({ ok: false, code: 'reserved', category: 'slur' })
       expect(rowCount()).toBe(0)
     })
   })
@@ -369,7 +377,7 @@ describe.skipIf(!sqliteAvailable())('ownership-checked import', () => {
       reserve('zxqword', 'whole')
       const res = await request({ name: 'zxqword', pubkey: 'b'.repeat(64) })
       expect(res.status).toBe(409)
-      expect(await res.json()).toMatchObject({ ok: false, code: 'reserved' })
+      expect(await res.json()).toMatchObject({ ok: false, code: 'reserved', category: 'slur' })
     })
     // A token term, so the insert's exact-match lookup cannot answer reserved
     // on the classification's behalf.

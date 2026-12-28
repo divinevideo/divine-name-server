@@ -1,10 +1,11 @@
 // ABOUTME: Allocates a restored creator's name without replacing another owner.
 // ABOUTME: Unassigned reservations can activate; collisions use stable bounded alternatives.
+import { reportedCategory } from './blocklist-match'
 import { resolveUsernameBlock, type BlockEnv } from './name-block'
 import { validateUsername, UsernameValidationError } from './validation'
 
 type Allocation = { kind: 'assigned'; name: string; created: boolean }
-  | { kind: 'reserved' } | { kind: 'unavailable' } | { kind: 'taken' }
+  | { kind: 'reserved'; category: string | null } | { kind: 'unavailable' } | { kind: 'taken' }
 interface OwnedName { name: string; username_canonical: string | null; status: string }
 
 async function ownedName(db: D1Database, pubkey: string): Promise<OwnedName | null> {
@@ -78,8 +79,14 @@ export async function allocateImportedName(
     // committed assignment instead of creating a different name on each retry.
     const winner = await ownedName(db, pubkey)
     if (winner) return reuseOwned(winner)
-    if (attempt === 0 && await db.prepare('SELECT 1 FROM reserved_words WHERE word=?').bind(candidate.canonical).first())
-      return { kind: 'reserved' }
+    // Classification already blocks a term's own spelling, so the insert's
+    // exact-match guard fires for a term added after the policy read above.
+    // That is still a reserved refusal, reporting the new term's category.
+    if (attempt === 0) {
+      const raced = await db.prepare('SELECT category FROM reserved_words WHERE word=?')
+        .bind(candidate.canonical).first<{ category: string }>()
+      if (raced) return { kind: 'reserved', category: reportedCategory(raced.category) }
+    }
   }
   return { kind: 'unavailable' }
 }
