@@ -154,12 +154,19 @@ export async function getUsernameByName(
   return result
 }
 
+// Match migration 0012's partial index exactly. SQLite cannot infer these
+// conditions from LOWER(pubkey) equality and an active-only status filter.
+// Keep the separate active check wherever pending releases must stay hidden.
+export const OWNED_USERNAME_FILTER = "pubkey IS NOT NULL AND status IN ('active', 'pending-release')"
+
 export async function getUsernameByPubkey(
   db: D1Database,
   pubkey: string
 ): Promise<Username | null> {
   const result = await db.prepare(
-    'SELECT * FROM usernames WHERE LOWER(pubkey) = LOWER(?) AND status = ?'
+    `SELECT * FROM usernames
+     WHERE LOWER(pubkey) = LOWER(?) AND status = ?
+       AND ${OWNED_USERNAME_FILTER}`
   ).bind(pubkey, 'active').first<Username>()
 
   return result
@@ -422,6 +429,7 @@ export async function claimUsername(
          revoked_at = ?,
          updated_at = ?
      WHERE LOWER(pubkey) = LOWER(?) AND status = 'active'
+       AND ${OWNED_USERNAME_FILTER}
        AND username_canonical != ?
        AND (
          NOT EXISTS (SELECT 1 FROM usernames WHERE username_canonical = ?)
@@ -802,8 +810,8 @@ export async function restoreUsername(
      SET status = 'revoked',
          revoked_at = ?,
          updated_at = ?
-     WHERE LOWER(pubkey) = LOWER(?)
-       AND status = 'active'
+     WHERE LOWER(pubkey) = LOWER(?) AND status = 'active'
+       AND ${OWNED_USERNAME_FILTER}
        AND username_canonical != ?
        AND EXISTS (
          SELECT 1 FROM usernames
@@ -854,7 +862,8 @@ export async function assignUsername(
      SET status = 'revoked',
          revoked_at = ?,
          updated_at = ?
-     WHERE LOWER(pubkey) = LOWER(?) AND status = 'active'`
+     WHERE LOWER(pubkey) = LOWER(?) AND status = 'active'
+       AND ${OWNED_USERNAME_FILTER}`
   ).bind(now, now, pubkey).run()
 
   // Assign username using canonical for uniqueness
