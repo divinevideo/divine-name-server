@@ -1,5 +1,6 @@
 // ABOUTME: Allocates a restored creator's name without replacing another owner.
 // ABOUTME: Unassigned reservations can activate; collisions use stable bounded alternatives.
+import { OWNED_USERNAME_FILTER } from '../db/queries'
 import { resolveUsernameBlock, type BlockEnv } from './name-block'
 import { validateUsername, UsernameValidationError } from './validation'
 
@@ -9,7 +10,7 @@ interface OwnedName { name: string; username_canonical: string | null; status: s
 
 async function ownedName(db: D1Database, pubkey: string): Promise<OwnedName | null> {
   return db.prepare(`SELECT name,username_canonical,status FROM usernames
-    WHERE LOWER(pubkey)=LOWER(?) AND status IN ('active','pending-release') LIMIT 1`)
+    WHERE LOWER(pubkey) = LOWER(?) AND ${OWNED_USERNAME_FILTER} LIMIT 1`)
     .bind(pubkey).first<OwnedName>()
 }
 
@@ -62,7 +63,7 @@ export async function allocateImportedName(
       SELECT ?,?,?,?,?,'active','vine-import',?,?,?
       WHERE NOT EXISTS(SELECT 1 FROM reserved_words WHERE word=?)
         AND NOT EXISTS(SELECT 1 FROM username_release_attempts WHERE state='finalized' AND LOWER(pubkey)=LOWER(?))
-        AND NOT EXISTS(SELECT 1 FROM usernames WHERE LOWER(pubkey)=LOWER(?) AND status IN ('active','pending-release'))
+        AND NOT EXISTS(SELECT 1 FROM usernames WHERE LOWER(pubkey) = LOWER(?) AND ${OWNED_USERNAME_FILTER})
       ON CONFLICT DO UPDATE SET name=excluded.name,username_display=excluded.username_display,
         username_canonical=excluded.username_canonical,pubkey=excluded.pubkey,relays=excluded.relays,
         status='active',claim_source='vine-import',updated_at=excluded.updated_at,
